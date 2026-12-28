@@ -4,7 +4,8 @@ import type {
 } from '@/types/items';
 import { apiFetch } from '@/utils/api';
 import {
-  ITEM_ACTION_MAX_TARGETS, itemFinderMessage, mergeItemActionResults, sanitizeItemClasses,
+  ITEM_ACTION_MAX_TARGETS, itemFinderMessage, mergeItemActionResults, normalizeFoundItem,
+  sanitizeItemClasses,
 } from '@/utils/itemFinder';
 
 /** A failed search or action, with the contract's `reason` kept for the UI to branch on. */
@@ -44,7 +45,10 @@ async function problemFrom(op: 'find' | 'action', res: Response): Promise<ItemFi
 }
 
 /**
- * The Live map's map-wide item search, and the bulk actions on what it finds.
+ * The item finder's map-wide search, and the bulk actions on what it finds.
+ *
+ * It talks to the companion mod through the backend and to nothing else: no CF
+ * Tools call, so the screen works on a server with no CF Tools binding at all.
  *
  * On demand and never polled: a search walks the companion mod's whole index for
  * the class, and the answer is a point-in-time list the admin then acts on. What
@@ -90,8 +94,14 @@ export function useItemFinder() {
         setError(await problemFrom('find', res));
         return null;
       }
-      const found = (await res.json()) as ItemFindResult;
+      const body = (await res.json()) as ItemFindResult;
       if (mine !== seq.current) return null;
+      // Attachments and cargo are newer than the route: settle them here, once, so
+      // nothing downstream has to ask whether the mod was old enough to omit them.
+      const found: ItemFindResult = {
+        ...body,
+        items: Array.isArray(body.items) ? body.items.map(normalizeFoundItem) : [],
+      };
       sessionRef.current = found.session;
       setClockOffset(found.at - Date.now());
       setResult(found);

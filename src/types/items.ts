@@ -95,6 +95,24 @@ export interface FoundItem {
   lifetimeRefreshedAgo: number | null;
   /** Never handled by a player since it spawned. */
   fresh: boolean;
+  /**
+   * Class names of the item's DIRECT attachments — an optic on a rifle, not the
+   * battery in the optic. The mod lists at most 12; `attachmentCount` is the total.
+   *
+   * These four are filled in by `normalizeFoundItem` when the answer lands, so a
+   * backend or mod that predates them reads as "nothing attached, not a container".
+   */
+  attachments: string[];
+  /** Total direct attachments; never less than `attachments.length`. */
+  attachmentCount: number;
+  /** Class names of the FIRST 5 items directly in the item's cargo. */
+  cargo: string[];
+  /**
+   * Total items directly in its cargo. `null` = not a container (or a mod too old
+   * to say); `0` = a container with nothing in it. The two are not the same thing
+   * and are never drawn the same way.
+   */
+  cargoCount: number | null;
 }
 
 export interface ItemFindClass {

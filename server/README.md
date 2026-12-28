@@ -243,12 +243,21 @@ ack summary — is `server/item-finder.js`; response shapes are in `openapi.json
   `;level=N` for `setHealthLevel` and `;seconds=N` for `expire`). Written only when
   at least one item changed; a failure to write it is logged and does not fail the
   response.
+- **What a found item carries (mod 1.7.0+)**: each item has `attachments` (classnames
+  of its direct attachments, at most 12) with `attachmentCount`, and `cargo` (the
+  first 5 classnames directly in its cargo) with `cargoCount`. The lists are samples
+  and the counts are totals, never below the list beside them. `cargoCount` is `null`
+  when there is no container to describe — the mod sent `-1` (no cargo space) or, on
+  1.6.0, nothing — and `cargo` is then always empty; `0` is an empty container. A
+  1.6.0 mod still answers a find, with `[]` / `0` / `[]` / `null`. Entries that are
+  not classnames are dropped, not repaired.
 
 Other answers: `409 unsupported` (mod older than 1.6.0 acks `"ignored"`),
 `409 disabled` (the mod's `itemIndex` is off), `503 mod_offline`.
 
-The full wire contract lives in the mod's own `openapi-ingest.json` (currently 1.6.0; a
-copy sits at the repo root). 1.6.0 adds the item finder's `findItems` / `itemAction`
+The full wire contract lives in the mod's own `openapi-ingest.json` (currently 1.7.0; a
+copy sits at the repo root). 1.7.0 adds each found item's attachments and cargo to the
+`find` rows, 1.6.0 the item finder's `findItems` / `itemAction`
 commands, and 1.5.0 the combat kinds. 1.4.0 added item identity to action events — `iid` (per-run
 item number), `fresh` (CE-spawned this run and never held) and `held` (ms in the
 player's hierarchy before a drop) — and a private `message` command alongside

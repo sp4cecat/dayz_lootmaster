@@ -6,7 +6,8 @@
  * the lifetime of / repair / delete / expire / set the condition of a chosen set).
  * This module is everything between the HTTP route and the command queue that can
  * be reasoned about without either: parsing the request, collapsing the mod's wire
- * format into the shape the Live map consumes, and reducing an action ack to counts.
+ * format into the shape the Item finder screen consumes, and reducing an action ack to counts.
+ * Ingest 1.7.0 adds what each found item carries: its attachments and its cargo.
  *
  * No I/O and no clock — `receivedAt` is passed in — so every rule here is pinned by
  * tests/server/item-finder.test.js without a server, a mod or a fake timer.
@@ -40,6 +41,15 @@ export const MAX_ACTION_TARGETS = 500;
 export const EXPIRE_DEFAULT_SECONDS = 60;
 export const EXPIRE_MIN_SECONDS = 10;
 export const EXPIRE_MAX_SECONDS = 86400;
+
+/**
+ * What a found item carries (ingest 1.7.0): the mod lists at most this many of its
+ * direct attachments and of the items directly in its cargo, and sends the full
+ * count beside each list. The same caps are applied here, so a mod that sends more
+ * cannot grow a row past them.
+ */
+export const MAX_FOUND_ATTACHMENTS = 12;
+export const MAX_FOUND_CARGO = 5;
 
 /** healthLevel 0..4, in the engine's order. */
 export const DAMAGE_STATES = ['pristine', 'worn', 'damaged', 'badly_damaged', 'ruined'];
@@ -77,6 +87,30 @@ const positiveInt = (v) => (Number.isInteger(v) && v > 0 && v <= INT32_MAX ? v :
 
 // Enforce's JsonSerializer writes a bool as 1/0; accept a real boolean too.
 const modBool = (v) => v === 1 || v === true;
+
+/**
+ * A count of things: a whole number from 0 up. The -1 sentinel, an absent member
+ * (a 1.6.0 mod) and anything that is not a count at all collapse to null.
+ */
+const modCount = (v) => {
+    const n = modStat(v);
+    return n !== null && Number.isInteger(n) && n <= INT32_MAX ? n : null;
+};
+
+/**
+ * The classnames in the first `max` entries of a list the mod sent. Anything that
+ * is not a classname is dropped rather than repaired — a truncated name is a class
+ * that does not exist — and the count sent beside the list still accounts for it.
+ */
+function classList(v, max) {
+    if (!Array.isArray(v)) return [];
+    const out = [];
+    for (const entry of v.slice(0, max)) {
+        const cls = modStr(entry);
+        if (cls && CLASSNAME_RE.test(cls)) out.push(cls);
+    }
+    return out;
+}
 
 /**
  * De-duplicate classnames case-insensitively, keeping the first spelling seen.
@@ -248,6 +282,20 @@ export function normalizeFindResult(rawFind, receivedAt, displayNameOf, requeste
         const bornAge = modStat(raw.bornAge);
         const refreshedAgo = lifetime !== null && lifetimeMax !== null ? lifetimeMax - lifetime : null;
 
+        // What the item itself carries (1.7.0; a 1.6.0 mod sends none of this). The
+        // lists are capped samples and the counts are the totals, so a count is
+        // never allowed below the list it sits beside.
+        const attachments = classList(raw.att, MAX_FOUND_ATTACHMENTS);
+        const attachmentCount = Math.max(modCount(raw.attCount) ?? 0, attachments.length);
+
+        // `cargoCount` is also the only word on whether the item is a container at
+        // all: -1 is "no cargo space", 0 an empty container. Without a count there
+        // is no container to describe, so a list that arrives beside a -1 (or
+        // beside nothing) is not reported as the contents of one.
+        const cargoTotal = modCount(raw.cargoCount);
+        const cargo = cargoTotal === null ? [] : classList(raw.cargo, MAX_FOUND_CARGO);
+        const cargoCount = cargoTotal === null ? null : Math.max(cargoTotal, cargo.length);
+
         items.push({
             id: `${session}:${iid}`,
             iid,
@@ -280,6 +328,13 @@ export function normalizeFindResult(rawFind, receivedAt, displayNameOf, requeste
             // item), where "refreshed N ago" has no meaning.
             lifetimeRefreshedAgo: refreshedAgo !== null && refreshedAgo >= 0 ? refreshedAgo : null,
             fresh: modBool(raw.fresh),
+            // Classnames as the game spells them, direct children only: an
+            // attachment's own attachments and a nested bag's contents are not here.
+            attachments,
+            attachmentCount,
+            cargo,
+            // null: not a container, or a mod too old to say. Never a zero.
+            cargoCount,
         });
     }
 

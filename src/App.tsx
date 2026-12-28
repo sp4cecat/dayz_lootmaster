@@ -29,6 +29,7 @@ import { LoadoutDesigner } from './components/LoadoutDesigner';
 import { SpawnableTypesManager } from './components/SpawnableTypesManager';
 import HeatMapModal from './components/HeatMapModal';
 import ItemScanModal from './components/ItemScanModal';
+import ItemFinderView from './components/itemfinder/ItemFinderView';
 import PlayerHistoryView from './components/history/PlayerHistoryView';
 import { useFlags } from './hooks/useHistoryData';
 import LiveMapView from './components/live/LiveMapView';
@@ -479,6 +480,14 @@ export default function App() {
                         )}
                         {view === 'map-tools:item-scan' && (
                             <ItemScanModal
+                                onClose={() => setView('cle')}
+                                selectedProfileId={selectedProfileId}
+                                missionName={selectedProfile?.missionName}
+                                isPanel={true}
+                            />
+                        )}
+                        {view === 'map-tools:item-finder' && (
+                            <ItemFinderView
                                 onClose={() => setView('cle')}
                                 selectedProfileId={selectedProfileId}
                                 missionName={selectedProfile?.missionName}

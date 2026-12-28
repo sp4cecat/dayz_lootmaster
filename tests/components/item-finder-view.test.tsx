@@ -7,11 +7,15 @@ import { act } from 'react';
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
 /**
- * The item finder on the Live map, driven through the real LiveMapView: the
- * toolbar row, the marker layer, the side-panel card and the confirmation. Only
- * the network and the CF Tools hooks are stubbed, so what is under test is the
- * selection model and the one thing that must never be wrong — that a destructive
- * action reaches the server only after it was confirmed, with the right targets.
+ * Map Tools → Item finder, driven through the real ItemFinderView: the search bar,
+ * the marker layer, the right rail and the confirmation. Only the network and the
+ * catalog are stubbed, so what is under test is the selection model and the one
+ * thing that must never be wrong — that a destructive action reaches the server
+ * only after it was confirmed, with the right targets.
+ *
+ * The CF Tools hooks are stubbed to THROW: the screen has to work on a server with
+ * no CF Tools binding, and the surest way to keep it that way is for any use of
+ * them to fail every test here.
  *
  * Same deliberately NON-SQUARE viewport as live-map-context-menu.test.tsx: at
  * 900x600 the map square sits 150px in from the left, which is what catches a
@@ -61,6 +65,10 @@ function found(iid: number, over: Row = {}): Row {
  *  3     an M4A1 inside a barrel;
  *  4     an AKM in Alice's inventory, drawn where she stands;
  *  5     a lone M4A1 on the ground, loaded from persistence.
+ *
+ * None of them carries the attachment / cargo fields, which is what a backend or
+ * mod from before those existed sends — so every test over ITEMS is also a test
+ * that the screen copes without them.
  */
 const ITEMS: Row[] = [
   found(1),
@@ -92,6 +100,8 @@ let findResponse: { status: number; body: unknown } = { status: 200, body: findB
 let actionResponse: { status: number; body: unknown } = { status: 200, body: {} };
 /** Every request the finder made, in order. */
 const calls: { path: string; method: string; body: any; headers: Record<string, string> }[] = [];
+/** Every path anything on the screen asked for, the finder's or not. */
+const requested: string[] = [];
 
 const finds = () => calls.filter(c => c.path.startsWith('/api/items/find'));
 const actions = () => calls.filter(c => c.path === '/api/items/action');
@@ -104,6 +114,7 @@ vi.mock('@/utils/api', () => ({
     const reply = (r: { status: number; body: unknown }) => ({
       ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.body,
     });
+    requested.push(path);
     if (path.startsWith('/api/items/')) {
       calls.push({
         path,
@@ -118,57 +129,24 @@ vi.mock('@/utils/api', () => ({
   getApiBase: () => 'http://localhost:4317',
 }));
 
-vi.mock('@/hooks/useCfToolsStatus', () => ({
-  useCfToolsStatus: () => ({
-    status: { connected: true, nickname: 'Test Server', capabilities: { gsm: true, gameLabs: true } },
-    reload: () => {},
-  }),
-}));
-
-vi.mock('@/hooks/useCfToolsActions', () => {
-  const noop = () => Promise.resolve({ ok: true });
-  return {
-    useCfToolsActions: () => ({
-      busy: false, error: null, clearError: () => {},
-      kick: noop, message: noop, raw: noop, teleport: noop, heal: noop, kill: noop,
-      spawnItem: noop, spawnLoadout: noop, gameLabsAction: noop, teleportAll: noop,
-      spawnItemWorld: noop, spawnAi: noop, startAirdrop: noop, spawnPile: noop, spawnPileFlat: noop,
-    }),
-    default: () => ({}),
-  };
+// The finder needs the companion mod and nothing else. Reaching for CF Tools — its
+// status, its snapshot or its actions — is a regression, so each hook fails loudly.
+// (Hoisted with the mocks: a factory runs at import time, before this file's own
+// top-level statements.)
+const cfToolsUsed = vi.hoisted(() => (hook: string) => () => {
+  throw new Error(`The item finder must not depend on CF Tools, but it called ${hook}.`);
 });
-
-const ALICE = {
-  sessionId: 'sess-1',
-  cftoolsId: 'cf-1',
-  name: 'Alice',
-  steamId: ALICE_STEAM,
-  position: [11520, 0, 11520] as [number, number, number],
-  health: 87.4,
-  handItem: null,
-  handItemLabel: null,
-  blood: 4800,
-  shock: 100,
-  energy: 1200,
-  water: 900,
-  alive: true,
-  ping: 40,
-  loaded: true,
-  banCount: 0,
-};
-
+vi.mock('@/hooks/useCfToolsStatus', () => ({
+  useCfToolsStatus: cfToolsUsed('useCfToolsStatus'),
+  default: cfToolsUsed('useCfToolsStatus'),
+}));
+vi.mock('@/hooks/useCfToolsActions', () => ({
+  useCfToolsActions: cfToolsUsed('useCfToolsActions'),
+  default: cfToolsUsed('useCfToolsActions'),
+}));
 vi.mock('@/hooks/useLiveSnapshot', () => ({
-  useLiveSnapshot: () => ({
-    snapshot: {
-      connected: true,
-      players: { at: 1, stale: false, items: [ALICE] },
-      vehicles: { at: 1, stale: false, items: [] },
-      events: { at: 1, stale: false, items: [] },
-      territories: { at: 1, stale: false, items: [] },
-      ai: { at: 1, stale: false, items: [] },
-    },
-    loading: false,
-  }),
+  useLiveSnapshot: cfToolsUsed('useLiveSnapshot'),
+  default: cfToolsUsed('useLiveSnapshot'),
 }));
 
 /** Whether the companion mod is reporting. The finder is useless without it. */
@@ -177,6 +155,10 @@ const CATALOG = new Map([
   ['M4A1', { displayName: 'M4-A1' }],
   ['AKM', { displayName: 'KA-M' }],
   ['Nail', { displayName: 'Nails' }],
+  ['M4_OEBttstck', { displayName: 'M4-A1 OE Buttstock' }],
+  ['ACOGOptic', { displayName: 'ACOG Scope' }],
+  ['SeaChest', { displayName: 'Sea Chest' }],
+  ['Rag', { displayName: 'Rags' }],
 ]);
 
 vi.mock('@/contexts/CatalogContext', () => ({
@@ -188,8 +170,10 @@ vi.mock('@/contexts/CatalogContext', () => ({
   }),
 }));
 
-import LiveMapView from '../../src/components/live/LiveMapView';
+import ItemFinderView from '../../src/components/itemfinder/ItemFinderView';
 import { ItemChipGrid } from '../../src/components/expansion/ItemChipGrid';
+import { NAV_ITEMS } from '../../src/consts/navigation';
+import { useHashRoute } from '../../src/hooks/useHashRoute';
 
 beforeAll(() => {
   if (typeof globalThis.ResizeObserver === 'undefined') {
@@ -218,6 +202,7 @@ beforeEach(() => {
   findResponse = { status: 200, body: findBody() };
   actionResponse = { status: 200, body: {} };
   calls.length = 0;
+  requested.length = 0;
 });
 
 /** Unmounted, not just detached: react-aria's popovers leave document listeners behind. */
@@ -235,7 +220,7 @@ async function render() {
   roots.push(root);
   await act(async () => {
     root.render(
-      <LiveMapView
+      <ItemFinderView
         onClose={() => {}}
         selectedProfileId="p1"
         missionName="dayzoffline.chernarusplus"
@@ -246,7 +231,7 @@ async function render() {
   return container;
 }
 
-const viewport = (c: Element) => c.querySelector('.cursor-grab, .cursor-crosshair') as HTMLElement;
+const viewport = (c: Element) => c.querySelector('[data-testid="item-finder-map"]') as HTMLElement;
 
 /** jsdom has no PointerEvent constructor; React 19 listens for the native type name. */
 function pointer(el: Element, type: string, clientX: number, clientY: number, shiftKey = false) {
@@ -318,11 +303,8 @@ async function suggest(input: HTMLInputElement, text: string, cls: string) {
   return option;
 }
 
-const openFinder = (container: Element) => click(container.querySelector('[data-testid="item-finder-toggle"]'));
-
-/** Open the finder row, pick the classes and run the search. */
+/** Pick the classes and run the search. The bar is always there — nothing to open. */
 async function search(container: Element, classes = ['M4A1', 'AKM']) {
-  await openFinder(container);
   for (const cls of classes) await pick(container, cls);
   await click(buttonNamed(container, 'Search'));
 }
@@ -344,6 +326,9 @@ const carried = (c: Element) => markerAt(c, 11520, 11520);
 const lone = (c: Element) => markerAt(c, 1536, 13824);
 
 const panel = (c: Element) => c.querySelector('[data-testid="item-finder-panel"]') as HTMLElement | null;
+/** The rail while nothing is selected. */
+const rail = (c: Element) => c.querySelector('[data-testid="item-finder-rail"]') as HTMLElement | null;
+const summary = (c: Element) => c.querySelector('[data-testid="item-finder-summary"]') as HTMLElement | null;
 const statCard = (c: Element) => c.querySelector('[data-testid="item-stat-card"]') as HTMLElement | null;
 const selectionRows = (c: Element) => c.querySelectorAll('[data-testid="item-selection-row"]').length;
 const confirmDialog = () => document.querySelector('[data-testid="item-action-confirm"]') as HTMLElement | null;
@@ -355,10 +340,34 @@ const OK = (over: Row = {}) => ({
 });
 
 describe('item finder — searching', () => {
-  it('stays out of the way until opened', async () => {
+  it('has its search bar on screen from the start, and searches nothing by itself', async () => {
     const container = await render();
-    expect(bar(container)).toBeNull();
+    // No toggle to find first: the bar is the top of the screen.
+    expect(bar(container)).toBeTruthy();
+    expect(container.querySelector('[data-testid="item-finder-toggle"]')).toBeNull();
+    expect(bar(container).querySelector('input')).toBeTruthy();
     expect(finds()).toHaveLength(0);
+  });
+
+  it('says how the screen works while there is nothing to show', async () => {
+    const container = await render();
+    const howto = container.querySelector('[data-testid="item-finder-howto"]');
+    expect(howto?.textContent).toContain('Pick one or two item classes');
+    expect(howto?.textContent).toContain('Shift-click');
+    expect(markers(container)).toHaveLength(0);
+  });
+
+  it('never touches CF Tools', async () => {
+    actionResponse = { status: 200, body: OK({ action: 'repair', requested: 1, done: 1 }) };
+    const container = await render();
+    await search(container);
+    await clickMarker(lone(container));
+    await click(buttonNamed(panel(container)!, 'Repair'));
+
+    // The CF Tools hooks throw if called (see the mocks), so getting this far is
+    // most of the proof; the rest is that nothing was asked of the CF Tools routes.
+    expect(requested.length).toBeGreaterThan(0);
+    expect(requested.filter(p => !p.startsWith('/api/items/'))).toEqual([]);
   });
 
   it('asks the backend for the picked classes, with no profile header', async () => {
@@ -372,7 +381,6 @@ describe('item finder — searching', () => {
 
   it('refuses a third class', async () => {
     const container = await render();
-    await openFinder(container);
     await pick(container, 'M4A1');
     await pick(container, 'AKM');
 
@@ -382,7 +390,6 @@ describe('item finder — searching', () => {
 
   it('turns a picked suggestion straight into a chip, searchable by display name', async () => {
     const container = await render();
-    await openFinder(container);
     const input = bar(container).querySelector('input') as HTMLInputElement;
 
     // Typed by display name, to prove the suggestion came from the catalog.
@@ -398,7 +405,6 @@ describe('item finder — searching', () => {
 
   it('never sends something that is not a classname', async () => {
     const container = await render();
-    await openFinder(container);
     // The route answers 400 to anything outside [A-Za-z0-9_].
     await pick(container, 'M4A1; DROP');
     expect(container.querySelector('[data-testid="item-finder-rejected"]')?.textContent).toContain('M4A1; DROP');
@@ -430,11 +436,48 @@ describe('item finder — searching', () => {
   it('is disabled with a hint when the companion mod is not connected', async () => {
     modConnected = false;
     const container = await render();
-    await openFinder(container);
 
     expect(container.querySelector('[data-testid="item-finder-offline"]')?.textContent).toContain('not connected');
     expect(buttonNamed(container, 'Search')?.disabled).toBe(true);
     expect((bar(container).querySelector('input') as HTMLInputElement).disabled).toBe(true);
+
+    // Not a dead screen: the rail says what is missing, how to fix it, and that CF
+    // Tools is not the thing to go looking at. The map is still there to look at.
+    const hint = container.querySelector('[data-testid="item-finder-mod-offline"]');
+    expect(hint?.textContent).toContain('Companion mod not connected');
+    expect(hint?.textContent).toContain('spacecat_dayz_server_api');
+    expect(hint?.textContent).toContain('CF Tools is not needed');
+    expect(container.querySelector('[data-testid="item-finder-howto"]')).toBeNull();
+    expect(viewport(container)).toBeTruthy();
+  });
+
+  it('sums the search up in the rail while nothing is selected', async () => {
+    const container = await render();
+    await search(container);
+
+    const text = summary(container)?.textContent ?? '';
+    expect(text).toContain('5 items found, drawn as 4 markers on the map.');
+    expect(text).toContain('M4A14 of 4');
+    expect(text).toContain('AKM1 of 1');
+    expect(text).toContain('Ground3');
+    expect(text).toContain('Containers & vehicles1');
+    expect(text).toContain('Players1');
+
+    // Filtered-out places say they are hidden rather than reading as zero.
+    await click([...bar(container).querySelectorAll('button')].find(b => b.textContent?.startsWith('Players')));
+    expect(summary(container)?.textContent).toContain('5 items found; the filter shows 4, drawn as 3 markers on the map.');
+    expect(summary(container)?.textContent).toContain('Players1 hidden');
+  });
+
+  it('says so when the search found nothing', async () => {
+    findResponse = {
+      status: 200,
+      body: findBody([], [{ cls: 'M4A1', total: 0, shown: 0, truncated: false }]),
+    };
+    const container = await render();
+    await search(container, ['M4A1']);
+    expect(summary(container)?.textContent).toContain('Nothing found');
+    expect(markers(container)).toHaveLength(0);
   });
 
   it('explains a mod too old to have an item index', async () => {
@@ -533,13 +576,13 @@ describe('item finder — markers', () => {
     expect(iconOf(carried(container))).toBe('backpack');
   });
 
-  it('draws under the live layer, so a player dot wins a shared click', async () => {
+  it('draws found items and nothing else — no live players, vehicles or events', async () => {
     const container = await render();
     await search(container);
-    const layer = container.querySelector('[data-testid="item-finder-layer"]') as HTMLElement;
-    const dot = container.querySelector('[data-testid="player-dot"]') as HTMLElement;
-    // Later in document order paints on top.
-    expect(layer.compareDocumentPosition(dot) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const map = viewport(container);
+    expect(map.querySelector('[data-testid="item-finder-layer"]')).toBeTruthy();
+    expect(map.querySelector('[data-testid="player-dot"]')).toBeNull();
+    expect(map.querySelector('[data-marker-kind]')).toBeNull();
   });
 
   it('mounts a tooltip only for the marker under the cursor', async () => {
@@ -554,6 +597,8 @@ describe('item finder — markers', () => {
     const tips = layer.querySelectorAll('[role="tooltip"]');
     expect(tips).toHaveLength(1);
     expect(tips[0].textContent).toContain('In Barrel_Green');
+    // An older mod reports no attachments or cargo: no line about them at all.
+    expect(tips[0].querySelector('[data-testid="item-tooltip-contents"]')).toBeNull();
   });
 
   it('hides a place when its filter chip is switched off, and drops it from the selection', async () => {
@@ -630,22 +675,20 @@ describe('item finder — selection', () => {
     expect(panel(container)).toBeTruthy();
   });
 
-  it('is mutually exclusive with the live marker selection', async () => {
+  it('swaps the rail between the selection and the search summary', async () => {
     const container = await render();
     await search(container);
+    expect(summary(container)).toBeTruthy();
 
     await clickMarker(lone(container));
     expect(panel(container)).toBeTruthy();
+    expect(rail(container)).toBeNull();
 
-    // Selecting a player drops the items…
-    await click(container.querySelector('button[aria-label="Alice"]'));
+    // The panel's own clear button gives the rail back to the summary.
+    await click(panel(container)!.querySelector('button[title="Clear selection"]'));
     expect(panel(container)).toBeNull();
-    expect(container.querySelector('[data-testid="live-player-panel"]')).toBeTruthy();
-
-    // …and selecting an item drops the player.
-    await clickMarker(lone(container));
-    expect(container.querySelector('[data-testid="live-player-panel"]')).toBeNull();
-    expect(panel(container)).toBeTruthy();
+    expect(summary(container)).toBeTruthy();
+    expect(markers(container)).toHaveLength(4);
   });
 
   it('removes one row from a multi-selection', async () => {
@@ -717,7 +760,7 @@ describe('item finder — stat card', () => {
       .toContain('lifetime of the Barrel_Green it is inside');
   });
 
-  it('says a carried item does not despawn, and jumps to its holder', async () => {
+  it('says a carried item does not despawn, and names its holder in plain text', async () => {
     const container = await render();
     await search(container);
     await clickMarker(carried(container));
@@ -727,12 +770,16 @@ describe('item finder — stat card', () => {
     expect(card.querySelector('[data-testid="item-spawned"]')?.textContent)
       .toContain('Loaded with a character at');
 
-    await click(card.querySelector('[data-testid="item-holder"]'));
-    expect(container.querySelector('[data-testid="live-player-panel"]')?.textContent).toContain('Alice');
-    expect(panel(container)).toBeNull();
+    // Name and id, to read and copy. There is no player marker on this map to jump
+    // to, so nothing here is a link or a button.
+    const location = card.querySelector('[data-testid="item-location"]') as HTMLElement;
+    expect(location.textContent).toContain('Carried by Alice');
+    expect(location.textContent).toContain(`Steam64 ${ALICE_STEAM}`);
+    expect(location.querySelector('button, a')).toBeNull();
+    expect(card.querySelector('[data-testid="item-holder"]')).toBeNull();
   });
 
-  it('offers no jump for a holder with no identity', async () => {
+  it('names no holder for a character with no identity', async () => {
     findResponse = {
       status: 200,
       body: findBody([found(9, {
@@ -746,7 +793,130 @@ describe('item finder — stat card', () => {
 
     const card = statCard(container)!;
     expect(card.textContent).toContain('Carried by a character (AI or body)');
-    expect(card.querySelector('[data-testid="item-holder"]')).toBeNull();
+    expect(card.textContent).not.toContain('Steam64');
+  });
+});
+
+/**
+ * What is on an item and what is in it. The four fields are newer than the route:
+ *  10  an M4A1 with three attachments, two of them listed;
+ *  11  a sea chest holding 23 things, the first five listed, with nothing attached;
+ *  12  an empty sea chest;
+ *  13  a plain nail box from a mod that sends none of the fields.
+ */
+describe('item finder — attachments and contents', () => {
+  const RIFLE = found(10, {
+    pos: [2000, 0, 2000],
+    attachments: ['M4_OEBttstck', 'ACOGOptic'], attachmentCount: 3, cargo: [], cargoCount: null,
+  });
+  const CHEST = found(11, {
+    cls: 'SeaChest', displayName: 'Sea Chest', pos: [4000, 0, 4000],
+    attachments: [], attachmentCount: 0,
+    cargo: ['Nail', 'Nail', 'Rag', 'M4A1', 'Unknown_Modded_Thing'], cargoCount: 23,
+  });
+  const EMPTY_CHEST = found(12, {
+    cls: 'SeaChest', displayName: 'Sea Chest', pos: [6000, 0, 6000],
+    attachments: [], attachmentCount: 0, cargo: [], cargoCount: 0,
+  });
+  const OLD = found(13, { pos: [8000, 0, 8000] });
+
+  const fitted = (c: Element) => markerAt(c, 2000, 2000);
+  const chest = (c: Element) => markerAt(c, 4000, 4000);
+  const emptyChest = (c: Element) => markerAt(c, 6000, 6000);
+  const old = (c: Element) => markerAt(c, 8000, 8000);
+
+  const attachments = (c: Element) => c.querySelector('[data-testid="item-attachments"]') as HTMLElement | null;
+  const contents = (c: Element) => c.querySelector('[data-testid="item-contents"]') as HTMLElement | null;
+  const rowsOf = (el: Element | null) => [...(el?.querySelectorAll('li') ?? [])].map(li => li.textContent);
+
+  beforeEach(() => {
+    findResponse = { status: 200, body: findBody([RIFLE, CHEST, EMPTY_CHEST, OLD], [
+      { cls: 'M4A1', total: 2, shown: 2, truncated: false },
+      { cls: 'SeaChest', total: 2, shown: 2, truncated: false },
+    ]) };
+  });
+
+  it('lists the attachments by display name, with the class beside it and a count of the rest', async () => {
+    const container = await render();
+    await search(container, ['M4A1', 'SeaChest']);
+    await clickMarker(fitted(container));
+
+    const section = attachments(container)!;
+    // The total, not the length of the list.
+    expect(section.textContent).toContain('Attachments3');
+    expect(rowsOf(section)).toEqual(['M4-A1 OE ButtstockM4_OEBttstck', 'ACOG ScopeACOGOptic']);
+    expect(section.textContent).toContain('+1 more');
+    // A rifle is not a container: no Contents section, not even an empty one.
+    expect(contents(container)).toBeNull();
+  });
+
+  it('lists the first five things in a container and states the total', async () => {
+    const container = await render();
+    await search(container, ['M4A1', 'SeaChest']);
+    await clickMarker(chest(container));
+
+    const section = contents(container)!;
+    expect(section.textContent).toContain('Contents5 of 23 items');
+    expect(rowsOf(section)).toEqual([
+      'NailsNail', 'NailsNail', 'RagsRag', 'M4-A1M4A1',
+      // Not in the catalog: the class name stands in for itself.
+      'Unknown_Modded_Thing',
+    ]);
+    // Nothing attached means no Attachments section — never "0 attachments".
+    expect(attachments(container)).toBeNull();
+    expect(statCard(container)!.textContent).not.toContain('Attachments');
+  });
+
+  it('says an empty container is empty', async () => {
+    const container = await render();
+    await search(container, ['M4A1', 'SeaChest']);
+    await clickMarker(emptyChest(container));
+
+    expect(contents(container)!.textContent).toBe('ContentsEmpty');
+    expect(rowsOf(contents(container))).toEqual([]);
+  });
+
+  it('shows neither section for an item from a mod that does not report them', async () => {
+    const container = await render();
+    await search(container, ['M4A1', 'SeaChest']);
+    await clickMarker(old(container));
+
+    expect(statCard(container)).toBeTruthy();
+    expect(attachments(container)).toBeNull();
+    expect(contents(container)).toBeNull();
+  });
+
+  it('gives a multi-selection one summary line per item, not the lists', async () => {
+    const container = await render();
+    await search(container, ['M4A1', 'SeaChest']);
+    await clickMarker(fitted(container));
+    await clickMarker(chest(container), true);
+    await clickMarker(emptyChest(container), true);
+    await clickMarker(old(container), true);
+
+    const rows = [...container.querySelectorAll('[data-testid="item-selection-row"]')];
+    const line = (row: Element) => row.querySelector('[data-testid="item-selection-contents"]')?.textContent ?? null;
+    expect(rows.map(line)).toEqual(['3 attachments', '23 items inside', 'empty', null]);
+    // The lists stay in the stat card.
+    expect(attachments(container)).toBeNull();
+    expect(contents(container)).toBeNull();
+    expect(panel(container)!.textContent).not.toContain('ACOG');
+  });
+
+  it('puts the same summary in the marker tooltip', async () => {
+    const container = await render();
+    await search(container, ['M4A1', 'SeaChest']);
+    const tip = async (marker: HTMLElement) => {
+      await act(async () => { marker.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+      const text = container.querySelector('[data-testid="item-tooltip-contents"]')?.textContent ?? null;
+      await act(async () => { marker.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })); });
+      return text;
+    };
+
+    expect(await tip(fitted(container))).toBe('3 attachments');
+    expect(await tip(chest(container))).toBe('23 items inside');
+    expect(await tip(emptyChest(container))).toBe('empty');
+    expect(await tip(old(container))).toBeNull();
   });
 });
 
@@ -778,6 +948,32 @@ describe('item finder — actions', () => {
     expect(finds()).toHaveLength(2);
     // …and the outcome is reported.
     expect(container.textContent).toContain('Delete — 2 of 2 succeeded.');
+  });
+
+  it('keeps the outcome in the rail once the deleted items are gone', async () => {
+    actionResponse = { status: 200, body: OK() };
+    const container = await render();
+    await search(container);
+    await clickMarker(pair(container));
+    await click(buttonNamed(panel(container)!, 'Delete'));
+    // The re-read after the delete no longer finds the pair.
+    findResponse = { status: 200, body: findBody(ITEMS.filter(i => i.iid !== 1 && i.iid !== 2)) };
+    await click(buttonNamed(document, 'Delete 2 items'));
+
+    // Nothing left selected, so the rail is the summary again — of the new list…
+    expect(panel(container)).toBeNull();
+    expect(summary(container)?.textContent).toContain('3 items found');
+    // …and it still says what happened, after the toast over the map has gone.
+    expect(container.querySelector('[data-testid="item-finder-toast"]')?.textContent)
+      .toBe('Delete — 2 of 2 succeeded.');
+    const last = () => container.querySelector('[data-testid="item-finder-last-action"]');
+    expect(last()?.textContent).toContain('Delete — 2 of 2 succeeded.');
+
+    // A refresh continues the same story; a new search starts another.
+    await click(buttonNamed(container, 'Refresh'));
+    expect(last()).toBeTruthy();
+    await click(buttonNamed(container, 'Search'));
+    expect(last()).toBeNull();
   });
 
   it('does not POST when the confirmation is cancelled', async () => {
@@ -913,5 +1109,38 @@ describe('item finder — actions', () => {
     await click(buttonNamed(panel(container)!, 'Repair'));
 
     expect(container.textContent).toContain('Repair — 0 of 1 succeeded, 1 failed (1 unconfirmed');
+  });
+});
+
+/**
+ * Where the screen lives. App.tsx mounts it for the view `map-tools:item-finder`,
+ * and the router only accepts a view that is a leaf of NAV_ITEMS — so the nav entry
+ * is both the sidebar link and what makes the URL resolve.
+ */
+describe('item finder — navigation', () => {
+  it('is listed under Map Tools, after the item scanner', () => {
+    const mapTools = NAV_ITEMS.find(i => i.id === 'map-tools');
+    const ids = (mapTools?.subItems ?? []).map(i => i.id);
+    expect(ids).toContain('item-finder');
+    expect(ids.indexOf('item-finder')).toBe(ids.indexOf('item-scan') + 1);
+    expect(mapTools?.subItems?.find(i => i.id === 'item-finder')?.label).toBe('Item finder');
+    // And nowhere under Live Server, where it used to be a toolbar toggle.
+    const live = NAV_ITEMS.find(i => i.id === 'live');
+    expect((live?.subItems ?? []).map(i => i.id)).not.toContain('item-finder');
+  });
+
+  it('resolves #/map-tools/item-finder to its own view', async () => {
+    function Probe() {
+      return <span data-testid="view">{useHashRoute().view}</span>;
+    }
+    window.location.hash = '#/map-tools/item-finder';
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => { root.render(<Probe />); });
+    // An id the router does not know falls back to 'cle'.
+    expect(container.querySelector('[data-testid="view"]')?.textContent).toBe('map-tools:item-finder');
+    window.location.hash = '';
   });
 });

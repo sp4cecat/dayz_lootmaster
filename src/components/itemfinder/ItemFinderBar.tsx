@@ -46,10 +46,13 @@ const CHIP_OFF = 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50 dark:b
  * The item finder's controls: pick one or two classes, search the whole map, and
  * narrow what came back by where it is.
  *
- * A second toolbar row rather than a modal, because the answer is the map itself —
- * the admin has to keep seeing it while they pick. The where-filter is the same
- * set the map layer draws from, so "Select all" can never select something that
- * is not on screen to be checked first.
+ * Always on screen above the map, because the answer is the map itself — the admin
+ * has to keep seeing it while they pick. The where-filter is the same set the map
+ * layer draws from, so "Select all" can never select something that is not on
+ * screen to be checked first.
+ *
+ * It needs the companion mod and nothing else: `useCatalog().connected` is the
+ * mod's own heartbeat, so the controls work on a server with no CF Tools binding.
  */
 export default function ItemFinderBar({
   result, searched, loading, busy, error, visibleItems, places,
@@ -232,12 +235,6 @@ export default function ItemFinderBar({
               );
             })}
           </ul>
-        )}
-
-        {result && (
-          <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            Click a marker for its details; shift-click to build a selection. An item inside something is drawn where its holder is.
-          </p>
         )}
       </div>
     </div>

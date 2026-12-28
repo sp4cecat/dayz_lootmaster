@@ -7,7 +7,7 @@ import MapImageLayer from '../map/MapImageLayer';
 import {
   Radio, Users, Car, MapPin, Flag, Bot, Settings, Clock, Thermometer,
   Copy, FileCode, Ruler, LocateFixed, Eye, Trash2, X,
-  Navigation, PackagePlus, PackageSearch, Plane, Skull,
+  Navigation, PackagePlus, Plane, Skull,
 } from 'lucide-react';
 import { cx } from '@/utils/cx';
 import { apiFetch } from '@/utils/api';
@@ -24,12 +24,6 @@ import { useCfToolsActions } from '@/hooks/useCfToolsActions';
 import { useFlags } from '@/hooks/useHistoryData';
 import { useQuantisedNow } from '@/hooks/useQuantisedNow';
 import { useSelectedPlayerHistory } from '@/hooks/useSelectedPlayerHistory';
-import { useItemFinder } from '@/hooks/useItemFinder';
-import type { FoundItem, ItemActionKind } from '@/types/items';
-import {
-  EXPIRE_SOON_SECONDS, ITEM_PLACES, filterByPlace, groupItems, isDestructiveItemAction,
-  itemActionConfirm, pruneSelection, summariseItemAction, toggleSelection, type ItemPlace,
-} from '@/utils/itemFinder';
 import type { LiveLayerKey, LivePlayer, LiveWorldInfo } from '@/types/cftools';
 import type { PlayerFlag } from '@/types/history';
 import TrackLayer from '../history/TrackLayer';
@@ -43,9 +37,6 @@ import RawActionPanel, { type RawActionTarget } from './RawActionPanel';
 import ConfirmDialog from './ConfirmDialog';
 import MapContextMenu, { type MapMenuItem } from './MapContextMenu';
 import MapSpawnPicker, { type SpawnPickerOption } from './MapSpawnPicker';
-import ItemFinderBar from './ItemFinderBar';
-import ItemFinderLayer from './ItemFinderLayer';
-import ItemFinderPanel from './ItemFinderPanel';
 import { buildSpawnTree, countSpawnTree, flattenSpawnTree } from '@/utils/loadoutSpawn';
 import { resolveLoadoutNode } from '@/utils/loadouts';
 import type { Loadout } from '@/types/loadouts';
@@ -134,16 +125,7 @@ type PendingAction =
   | { kind: 'teleport-all'; at: WorldPoint; players: { steam64: string; name: string }[] }
   | { kind: 'spawn-ai'; at: WorldPoint }
   | { kind: 'airdrop'; at: WorldPoint }
-  | { kind: 'loadout'; at: WorldPoint }
-  // A destructive item-finder action. It holds the items themselves, not their ids:
-  // what the dialog counted is exactly what the confirmation sends, even if the
-  // selection or the result list moves while the dialog is open.
-  | { kind: 'item-action'; action: ItemActionKind; level?: number; items: FoundItem[] };
-
-/** Stable empties, so "nothing selected" never allocates and never re-renders. */
-const NO_ITEM_IDS: ReadonlySet<string> = new Set<string>();
-const NO_FOUND_ITEMS: FoundItem[] = [];
-const ORIGIN: WorldPoint = { x: 0, z: 0 };
+  | { kind: 'loadout'; at: WorldPoint };
 
 /** What the AI spawn form collects. Faction/loadout only apply to eAI patrols. */
 interface AiSpawnForm {
@@ -249,95 +231,6 @@ export default function LiveMapView({
   const { snapshot, loading } = useLiveSnapshot(selectedProfileId, layers, status.connected);
 
   const [selection, setSelection] = useState<MarkerSelection | null>(null);
-
-  // --- Item finder ------------------------------------------------------------
-  // A map-wide search of the companion mod's item index. Its selection is a SET of
-  // item ids held here, deliberately not a sixth `MarkerSelection` kind: that type
-  // is single-valued, every consumer of it (rawTarget, markerInfo, the side panel)
-  // would let an 'item' fall through to its last branch, and a `LiveLayerKey` for
-  // items would drag a thousand-row search into the 5 s CF Tools poll. The two
-  // selections are mutually exclusive — see selectMarker / selectItems.
-  const finder = useItemFinder();
-  const {
-    result: finderResult, classes: finderClasses, search: searchItems,
-    refresh: refreshItems, clear: clearItems, runAction: runFinderAction,
-  } = finder;
-  const [finderOpen, setFinderOpen] = useState(false);
-  // A failed action is explained in the finder's row — and for a stale session that
-  // row holds the "Search again" button — so a failure opens it. The toast alone is
-  // gone in four seconds.
-  const finderError = finder.error;
-  useEffect(() => { if (finderError) setFinderOpen(true); }, [finderError]);
-  const [itemPlaces, setItemPlaces] = useState<ReadonlySet<ItemPlace>>(
-    () => new Set(ITEM_PLACES.map(p => p.key)),
-  );
-  const [selectedItems, setSelectedItems] = useState<ReadonlySet<string>>(NO_ITEM_IDS);
-
-  // The where-filter decides what is drawn AND what can be selected: an item the
-  // admin has hidden must not be sitting in a set that Delete is about to act on.
-  const visibleItems = useMemo(
-    () => filterByPlace(finderResult?.items ?? NO_FOUND_ITEMS, itemPlaces),
-    [finderResult, itemPlaces],
-  );
-  const itemGroups = useMemo(() => groupItems(visibleItems), [visibleItems]);
-  // Slot colours follow the order the answer lists the classes in, so the bar's
-  // swatches and the map's glyphs cannot disagree.
-  const slotClasses = useMemo(
-    () => (finderResult ? finderResult.classes.map(c => c.cls) : finderClasses),
-    [finderResult, finderClasses],
-  );
-  // Derived through visibleItems, so an id that a refresh or a filter has just
-  // removed is already gone from the card on the same render — the prune below
-  // only tidies the set behind it.
-  const selectedItemList = useMemo(
-    () => (selectedItems.size ? visibleItems.filter(i => selectedItems.has(i.id)) : NO_FOUND_ITEMS),
-    [visibleItems, selectedItems],
-  );
-  useEffect(() => {
-    setSelectedItems(prev => pruneSelection(prev, new Set(visibleItems.map(i => i.id))));
-  }, [visibleItems]);
-
-  /** Select a live marker (or nothing). Selecting one drops any found items. */
-  const selectMarker = useCallback((sel: MarkerSelection | null) => {
-    setSelection(sel);
-    if (sel) setSelectedItems(NO_ITEM_IDS);
-  }, []);
-
-  /**
-   * An item marker was clicked. A plain click selects just that marker's items;
-   * shift toggles them in or out of the set. Either way the live marker selection
-   * goes, since the side panel can only show one of the two.
-   */
-  const selectItems = useCallback((ids: string[], additive: boolean) => {
-    setSelectedItems(prev => (additive ? toggleSelection(prev, ids) : new Set(ids)));
-    setSelection(null);
-  }, []);
-
-  /** "Select all" for a class: joins the set, so both classes can be gathered in turn. */
-  const selectAllOfClass = useCallback((cls: string) => {
-    const want = cls.toLowerCase();
-    const ids = visibleItems.filter(i => i.cls.toLowerCase() === want).map(i => i.id);
-    if (ids.length === 0) return;
-    setSelectedItems(prev => new Set([...prev, ...ids]));
-    setSelection(null);
-  }, [visibleItems]);
-
-  const removeSelectedItem = useCallback((id: string) => {
-    setSelectedItems(prev => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next.size ? next : NO_ITEM_IDS;
-    });
-  }, []);
-
-  const toggleItemPlace = useCallback((place: ItemPlace) => {
-    setItemPlaces(prev => {
-      const next = new Set(prev);
-      if (next.has(place)) next.delete(place); else next.add(place);
-      return next;
-    });
-  }, []);
 
   // Live loot-cycle flags, joined onto the roster by steam64. Read from the
   // history backend, not CF Tools, so the ring and the card row work on a server
@@ -490,11 +383,6 @@ export default function LiveMapView({
   teleportTargetRef.current = teleportTarget;
   const measureRef = useRef<Measurement | null>(null);
   measureRef.current = measure;
-  const selectedItemsRef = useRef(selectedItems);
-  selectedItemsRef.current = selectedItems;
-  // The background gesture reports a world point, not the event, so the modifier
-  // of the press that started it is noted on the way in (see the viewport below).
-  const shiftHeld = useRef(false);
 
   const view = useMapPanZoom({
     worldSize: map.worldSize,
@@ -518,12 +406,6 @@ export default function LiveMapView({
         setMeasure({ from: pending.from, to: { x: hit.x, z: hit.z } });
         return;
       }
-      // A shift-click that misses its marker by a pixel must not throw away the
-      // selection it was adding to. Nothing else happens either: selecting the
-      // territory underneath would clear the item set just the same.
-      if (shiftHeld.current && selectedItemsRef.current.size > 0) return;
-      // A plain click on empty map clears found items along with the marker selection.
-      setSelectedItems(NO_ITEM_IDS);
       // A flag glyph is hard to hit when players and vehicles cluster on it, so
       // the circle counts as part of the target. This runs on the background
       // gesture rather than a hit area on the circle itself: markers stop the
@@ -540,11 +422,11 @@ export default function LiveMapView({
   // One callback per layer rather than one per marker: the markers are memoised, and a
   // closure freshly allocated on every render would defeat that entirely. They take the
   // id as an argument for the same reason.
-  const selectTerritory = useCallback((id: string) => selectMarker({ kind: 'territory', id }), [selectMarker]);
-  const selectEvent = useCallback((id: string) => selectMarker({ kind: 'event', id }), [selectMarker]);
-  const selectVehicle = useCallback((id: string) => selectMarker({ kind: 'vehicle', id }), [selectMarker]);
-  const selectAi = useCallback((id: string) => selectMarker({ kind: 'ai', id }), [selectMarker]);
-  const selectPlayer = useCallback((id: string) => selectMarker({ kind: 'player', id }), [selectMarker]);
+  const selectTerritory = useCallback((id: string) => setSelection({ kind: 'territory', id }), []);
+  const selectEvent = useCallback((id: string) => setSelection({ kind: 'event', id }), []);
+  const selectVehicle = useCallback((id: string) => setSelection({ kind: 'vehicle', id }), []);
+  const selectAi = useCallback((id: string) => setSelection({ kind: 'ai', id }), []);
+  const selectPlayer = useCallback((id: string) => setSelection({ kind: 'player', id }), []);
 
   const dragTeleport = useCallback((player: LivePlayer, dest: { x: number; z: number }) => {
     // A drop off the map edge clamps to the world bounds.
@@ -667,55 +549,6 @@ export default function LiveMapView({
     }
     notify(result.ok ? `${done}.` : (result.error || 'Action failed.'));
   }, [notify]);
-
-  /**
-   * Run an item-finder action and report it. The summary names `missing` and
-   * `skipped` separately from `failed`: one despawned first and the other was never
-   * eligible, and neither is something the admin needs to retry.
-   */
-  const runItemAction = useCallback(async (action: ItemActionKind, items: FoundItem[], level?: number) => {
-    const outcome = await runFinderAction(action, items, {
-      level,
-      seconds: action === 'expire' ? EXPIRE_SOON_SECONDS : undefined,
-    });
-    if (outcome.ok) {
-      report({ ok: true }, summariseItemAction(outcome.result, level));
-      return;
-    }
-    // A large action goes out in batches; say what the earlier ones did before
-    // the one that failed.
-    report({
-      ok: false,
-      error: outcome.partial
-        ? `${summariseItemAction(outcome.partial, level)}. Then: ${outcome.error.message}`
-        : outcome.error.message,
-    }, '');
-  }, [runFinderAction, report]);
-
-  /**
-   * The side panel asked for an action on the selection. Anything that destroys
-   * goes through the shared `pending` slot, so it can never open over another
-   * server-action dialog; the rest (reset the lifetime, repair, a condition short
-   * of ruined) is recoverable and fires straight away.
-   */
-  const requestItemAction = useCallback((action: ItemActionKind, level?: number) => {
-    if (selectedItemList.length === 0) return;
-    if (isDestructiveItemAction(action, level)) {
-      setPending({ kind: 'item-action', action, level, items: selectedItemList });
-      return;
-    }
-    void runItemAction(action, selectedItemList, level);
-  }, [selectedItemList, runItemAction]);
-
-  /** The roster id of an online player, for "Carried by <name>" to jump to them. */
-  const rosterIdFor = useCallback((steam64: string) => {
-    const pl = snapshot?.players?.items.find(p => p.steamId === steam64);
-    return pl ? livePlayerId(pl) : null;
-  }, [snapshot]);
-
-  const itemConfirm = pending?.kind === 'item-action'
-    ? itemActionConfirm(pending.action, pending.items, pending.level)
-    : null;
 
   /** All connected players with a steam64 — the only ones any action can target. */
   const targetablePlayers = useMemo(
@@ -1008,31 +841,6 @@ export default function LiveMapView({
           )}
 
           <div className="flex items-center gap-1 ml-auto">
-            {/* Opens the item finder's row. Closing it hides the controls only —
-                results already on the map stay until cleared. */}
-            <button
-              type="button"
-              data-testid="item-finder-toggle"
-              aria-pressed={finderOpen}
-              disabled={!status.connected}
-              onClick={() => setFinderOpen(o => !o)}
-              title={status.connected
-                ? 'Search the whole map for one or two item classes'
-                : 'The live map needs CF Tools connected first.'}
-              className={cx(
-                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors disabled:opacity-50 disabled:cursor-not-allowed',
-                finderOpen
-                  ? 'bg-primary-50 text-primary-700 border-primary-200 dark:bg-primary-900/20 dark:text-primary-300 dark:border-primary-800'
-                  : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50 dark:bg-gray-900 dark:text-gray-400 dark:border-gray-700',
-              )}
-            >
-              <PackageSearch size={13} />
-              Find items
-              {finderResult && (
-                <span className="text-[10px] text-gray-400">({finderResult.items.length})</span>
-              )}
-            </button>
-            <span className="mx-1 h-5 w-px bg-gray-200 dark:bg-gray-700" aria-hidden="true" />
             {LAYER_META.map(({ key, label, icon: Icon }) => {
               const on = enabledLayers.has(key);
               const layer = snapshot?.[key];
@@ -1060,24 +868,6 @@ export default function LiveMapView({
             })}
           </div>
         </div>
-
-        {/* Item finder: a second toolbar row, so the map stays in view while picking. */}
-        {finderOpen && status.connected && (
-          <ItemFinderBar
-            result={finderResult}
-            searched={slotClasses}
-            loading={finder.loading}
-            busy={finder.busy}
-            error={finder.error}
-            visibleItems={visibleItems}
-            places={itemPlaces}
-            onTogglePlace={toggleItemPlace}
-            onSearch={searchItems}
-            onRefresh={refreshItems}
-            onClear={clearItems}
-            onSelectAll={selectAllOfClass}
-          />
-        )}
 
         {/* Not-connected empty state */}
         {!status.connected ? (
@@ -1110,10 +900,6 @@ export default function LiveMapView({
             <div
               ref={view.viewportRef}
               {...view.viewportHandlers}
-              onPointerDown={(e) => {
-                shiftHeld.current = e.shiftKey;
-                view.viewportHandlers.onPointerDown(e);
-              }}
               onContextMenu={openContextMenu}
               className={cx(
                 'relative flex-1 min-w-0 bg-black rounded-xl overflow-hidden border border-gray-200 dark:border-gray-800 select-none touch-none',
@@ -1148,21 +934,6 @@ export default function LiveMapView({
               ) : (
                 <div className="absolute inset-0 flex items-center justify-center text-xs text-gray-400 pointer-events-none">
                   No map preview for "{map.displayName}"
-                </div>
-              )}
-
-              {/* Found items: their own overlay, UNDER the live one so a player dot or
-                  a vehicle always wins a shared click, and not gated on `snapshot` —
-                  a search answers whether or not CF Tools has polled yet. */}
-              {view.size > 0 && itemGroups.length > 0 && (
-                <div style={view.overlayStyle} className="pointer-events-none" data-testid="item-finder-layer">
-                  <ItemFinderLayer
-                    groups={itemGroups}
-                    classes={slotClasses}
-                    view={view}
-                    selected={selectedItems}
-                    onSelect={selectItems}
-                  />
                 </div>
               )}
 
@@ -1355,22 +1126,6 @@ export default function LiveMapView({
               selection={selection}
               flags={flagsByPid}
               onClearSelection={() => setSelection(null)}
-              itemCard={selectedItemList.length > 0 ? (footer) => (
-                <ItemFinderPanel
-                  items={selectedItemList}
-                  classes={slotClasses}
-                  serverStartedAt={finderResult?.serverStartedAt ?? null}
-                  clockOffset={finder.clockOffset}
-                  busy={finder.busy}
-                  rosterIdFor={rosterIdFor}
-                  onSelectPlayer={selectFromRoster}
-                  onCentre={(item) => centreOnWorld(item.pos[0], item.pos[2])}
-                  onRemove={removeSelectedItem}
-                  onClear={() => setSelectedItems(NO_ITEM_IDS)}
-                  onAction={requestItemAction}
-                  footer={footer}
-                />
-              ) : undefined}
               playerCard={(player, footer) => (
                 <LivePlayerPanel
                   player={player}
@@ -1544,7 +1299,7 @@ export default function LiveMapView({
           isOpen={pending?.kind === 'airdrop'}
           title="Start an airdrop here"
           confirmLabel="Start airdrop"
-          at={pending && 'at' in pending ? pending.at : ORIGIN}
+          at={pending?.at ?? { x: 0, z: 0 }}
           options={missionOptions}
           loading={missionsLoading}
           emptyMessage="No airdrop missions configured for this map. Add one in Addons → Expansion → Air Drops."
@@ -1563,7 +1318,7 @@ export default function LiveMapView({
           isOpen={pending?.kind === 'loadout'}
           title="Spawn a loadout here"
           confirmLabel="Spawn"
-          at={pending && 'at' in pending ? pending.at : ORIGIN}
+          at={pending?.at ?? { x: 0, z: 0 }}
           options={loadoutOptions}
           emptyMessage="No loadouts saved for this map yet."
           busy={actions.busy}
@@ -1575,32 +1330,6 @@ export default function LiveMapView({
             const { at } = pending;
             setPending(null);
             await spawnLoadoutPile(id, at);
-          }}
-        />
-
-        {/* Item finder: delete, expire and ruin. The message counts what is about to
-            be touched and where it is — an item in a backpack is someone's gear. */}
-        <ConfirmDialog
-          open={pending?.kind === 'item-action'}
-          title={itemConfirm?.title ?? 'Item action'}
-          destructive
-          message={itemConfirm ? (
-            <div data-testid="item-action-confirm">
-              <p>{itemConfirm.question}</p>
-              {itemConfirm.breakdown && <p className="mt-1 font-medium">{itemConfirm.breakdown}.</p>}
-              {itemConfirm.notes.map(note => (
-                <p key={note} className="mt-2 text-xs text-gray-500 dark:text-gray-400">{note}</p>
-              ))}
-            </div>
-          ) : null}
-          confirmLabel={itemConfirm?.confirmLabel}
-          busy={finder.busy}
-          onCancel={() => setPending(null)}
-          onConfirm={async () => {
-            if (pending?.kind !== 'item-action') return;
-            const { action, level, items } = pending;
-            setPending(null);
-            await runItemAction(action, items, level);
           }}
         />
       </div>

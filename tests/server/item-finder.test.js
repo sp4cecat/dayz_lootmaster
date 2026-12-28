@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
     ITEM_ACTIONS,
     MAX_ACTION_TARGETS,
+    MAX_FOUND_ATTACHMENTS,
+    MAX_FOUND_CARGO,
     parseFindQuery,
     classifyFindAck,
     normalizeFindResult,
@@ -40,6 +42,10 @@ const wireItem = (over = {}) => ({
     bornAge: 1200,
     origin: 1,
     fresh: 1,
+    att: [],
+    attCount: 0,
+    cargo: [],
+    cargoCount: -1,
     ...over,
 });
 
@@ -154,6 +160,10 @@ describe('normalizeFindResult — envelope', () => {
                 bornAt: AT - 1200 * 1000,
                 lifetimeRefreshedAgo: 600,
                 fresh: true,
+                attachments: [],
+                attachmentCount: 0,
+                cargo: [],
+                cargoCount: null,
             }],
         });
     });
@@ -333,6 +343,10 @@ describe('normalizeFindResult — sentinel collapse', () => {
             bornAt: null,
             lifetimeRefreshedAgo: null,
             fresh: false,
+            attachments: [],
+            attachmentCount: 0,
+            cargo: [],
+            cargoCount: null,
         });
     });
 
@@ -480,6 +494,135 @@ describe('normalizeFindResult — where the item is', () => {
 
     it('gives a ground item no root class even if the mod sends one', () => {
         expect(one({ rootKind: 'self', rootCls: 'AKM' }).rootCls).toBeNull();
+    });
+});
+
+describe('normalizeFindResult — what the item carries', () => {
+    const carried = (over) => {
+        const { attachments, attachmentCount, cargo, cargoCount } = one(over);
+        return { attachments, attachmentCount, cargo, cargoCount };
+    };
+    const classes = (n, prefix = 'Item') => Array.from({ length: n }, (_, i) => `${prefix}_${i + 1}`);
+
+    it('reports attachments and cargo with their totals', () => {
+        expect(carried({
+            att: ['AK_WoodBttstck', 'AK_WoodHndgrd', 'Mag_AKM_30Rnd'],
+            attCount: 3,
+            cargo: ['Rag', 'BandageDressing'],
+            cargoCount: 2,
+        })).toEqual({
+            attachments: ['AK_WoodBttstck', 'AK_WoodHndgrd', 'Mag_AKM_30Rnd'],
+            attachmentCount: 3,
+            cargo: ['Rag', 'BandageDressing'],
+            cargoCount: 2,
+        });
+    });
+
+    it('keeps the totals when the lists are only a sample of them', () => {
+        expect(carried({ att: classes(12), attCount: 31, cargo: classes(5), cargoCount: 64 })).toEqual({
+            attachments: classes(12),
+            attachmentCount: 31,
+            cargo: classes(5),
+            cargoCount: 64,
+        });
+    });
+
+    it('keeps repeats: five of one class in a bag is five entries', () => {
+        expect(carried({ cargo: ['Rag', 'Rag', 'Rag'], cargoCount: 3 }).cargo).toEqual(['Rag', 'Rag', 'Rag']);
+        expect(carried({ att: ['Nail', 'Nail'], attCount: 2 }).attachments).toEqual(['Nail', 'Nail']);
+    });
+
+    it('defaults all four for a 1.6.0 mod, which sends none of them', () => {
+        const old = { att: undefined, attCount: undefined, cargo: undefined, cargoCount: undefined };
+        expect(carried(old)).toEqual({ attachments: [], attachmentCount: 0, cargo: [], cargoCount: null });
+        // Absent, not merely undefined: the row a 1.6.0 mod actually serialises.
+        const row = wireItem();
+        for (const k of ['att', 'attCount', 'cargo', 'cargoCount']) delete row[k];
+        expect(find({ items: [row] }).items[0]).toMatchObject({
+            attachments: [], attachmentCount: 0, cargo: [], cargoCount: null,
+        });
+    });
+
+    it('tells an item with no cargo space (-1) from an empty container (0)', () => {
+        expect(carried({ cargo: [], cargoCount: -1 })).toMatchObject({ cargo: [], cargoCount: null });
+        expect(carried({ cargo: [], cargoCount: 0 })).toMatchObject({ cargo: [], cargoCount: 0 });
+    });
+
+    it('does not report contents for something that is not known to be a container', () => {
+        // The count is the only word on whether there IS a container; a list beside
+        // a -1, or beside no count at all, is not the contents of one.
+        for (const cargoCount of [-1, undefined, null, '3', 2.5, NaN, 2 ** 31]) {
+            expect(carried({ cargo: ['Rag', 'Rag'], cargoCount })).toMatchObject({ cargo: [], cargoCount: null });
+        }
+    });
+
+    it('falls back to the length of the list when the attachment count is unusable', () => {
+        for (const attCount of [-1, undefined, null, '2', 1.5, NaN, 2 ** 31]) {
+            expect(carried({ att: ['A', 'B'], attCount })).toMatchObject({ attachments: ['A', 'B'], attachmentCount: 2 });
+        }
+    });
+
+    it('never reports a count below the list it sits beside', () => {
+        expect(carried({ att: ['A', 'B', 'C'], attCount: 1 }).attachmentCount).toBe(3);
+        expect(carried({ att: ['A', 'B', 'C'], attCount: 0 }).attachmentCount).toBe(3);
+        expect(carried({ cargo: ['A', 'B', 'C'], cargoCount: 1 })).toMatchObject({ cargo: ['A', 'B', 'C'], cargoCount: 3 });
+        expect(carried({ cargo: ['A'], cargoCount: 0 })).toMatchObject({ cargo: ['A'], cargoCount: 1 });
+    });
+
+    it('keeps a count with no list to go with it', () => {
+        expect(carried({ att: [], attCount: 4 })).toMatchObject({ attachments: [], attachmentCount: 4 });
+        expect(carried({ att: undefined, attCount: 4 })).toMatchObject({ attachments: [], attachmentCount: 4 });
+        expect(carried({ cargo: undefined, cargoCount: 9 })).toMatchObject({ cargo: [], cargoCount: 9 });
+    });
+
+    it('reads a list that is not an array as empty', () => {
+        for (const list of [null, 'Rag', 7, { 0: 'Rag', length: 1 }, true]) {
+            expect(carried({ att: list, attCount: 2, cargo: list, cargoCount: 2 })).toEqual({
+                attachments: [], attachmentCount: 2, cargo: [], cargoCount: 2,
+            });
+        }
+    });
+
+    it('drops entries that are not classnames, and trims the ones that are', () => {
+        const junk = [7, null, '', '   ', ['Rag'], { cls: 'Rag' }, true, 'Has Space', 'A;b=1', '<b>x</b>'];
+        expect(carried({ att: [...junk, ' AK_Bayonet '], attCount: 11 })).toMatchObject({
+            attachments: ['AK_Bayonet'],
+            attachmentCount: 11,
+        });
+        expect(carried({ cargo: [7, ' Rag ', '', null], cargoCount: 4 })).toMatchObject({ cargo: ['Rag'], cargoCount: 4 });
+    });
+
+    it('drops an over-long name rather than truncating it into a class that does not exist', () => {
+        const ok = 'x'.repeat(128);
+        const tooLong = 'x'.repeat(129);
+        expect(carried({ att: [ok, tooLong], attCount: 2 })).toMatchObject({ attachments: [ok], attachmentCount: 2 });
+        expect(carried({ cargo: [tooLong, ok], cargoCount: 2 })).toMatchObject({ cargo: [ok], cargoCount: 2 });
+    });
+
+    it('reads no further than the cap of each list', () => {
+        expect(MAX_FOUND_ATTACHMENTS).toBe(12);
+        expect(MAX_FOUND_CARGO).toBe(5);
+
+        const r = carried({ att: classes(40), attCount: 40, cargo: classes(40), cargoCount: 40 });
+        expect(r).toEqual({
+            attachments: classes(12),
+            attachmentCount: 40,
+            cargo: classes(5),
+            cargoCount: 40,
+        });
+
+        // Over-long AND under-counted: the cap still holds, and the count is raised
+        // only to what is shown, not to the length of a list the contract forbids.
+        const short = carried({ att: classes(40), attCount: 3, cargo: classes(40), cargoCount: 2 });
+        expect(short).toMatchObject({ attachmentCount: 12, cargoCount: 5 });
+        expect(short.attachments).toHaveLength(12);
+        expect(short.cargo).toHaveLength(5);
+    });
+
+    it('does not let a malformed list cost the row itself', () => {
+        const r = find({ items: [wireItem({ att: 'nope', attCount: 'nope', cargo: 9, cargoCount: {} })] });
+        expect(r.items).toHaveLength(1);
+        expect(r.classes[0]).toEqual({ cls: 'AKM', total: 1, shown: 1, truncated: false });
     });
 });
 

@@ -1,5 +1,5 @@
 /**
- * Pure logic for the Live map's item finder: where an item counts as being, how
+ * Pure logic for the Map Tools item finder: where an item counts as being, how
  * co-located items collapse into one marker, and the wording of the stat card.
  *
  * Nothing here touches React or the DOM, so the rules — which are the part an
@@ -70,6 +70,22 @@ export function holderLabel(item: Pick<FoundItem, 'holderName' | 'holderId'>): s
   return item.holderName || item.holderId || null;
 }
 
+/**
+ * The stat card's Location: where the item is, and for one carried by a known
+ * player, their steam64 on a line of its own. Plain text on purpose — this screen
+ * has no player markers to jump to, and the id is what an admin copies to look the
+ * player up elsewhere. When the id is already standing in for a missing name it is
+ * not repeated.
+ */
+export function describeLocation(
+  item: Pick<FoundItem, 'rootKind' | 'rootCls' | 'where' | 'holderName' | 'holderId'>,
+): ItemFact {
+  const notes = itemPlace(item) === 'carried' && item.holderName && item.holderId
+    ? [`Steam64 ${item.holderId}`]
+    : [];
+  return { text: locationText(item), notes };
+}
+
 export function locationText(
   item: Pick<FoundItem, 'rootKind' | 'rootCls' | 'where' | 'holderName' | 'holderId'>,
 ): string {
@@ -91,9 +107,10 @@ export function locationText(
 // ---------------------------------------------------------------------------
 
 /**
- * One colour per searched class. Fuchsia and teal because every other hue on the
- * live map already means something: orange players, green AI, sky vehicles, rose
- * territories, amber ruler and pins.
+ * One colour per searched class. Fuchsia and teal because every other hue the map
+ * tools draw with already means something on the Live map — orange players, green
+ * AI, sky vehicles, rose territories, amber ruler and pins — and an admin moves
+ * between the two screens.
  */
 export const ITEM_SLOTS = [
   { name: 'fuchsia', text: 'text-fuchsia-400', bg: 'bg-fuchsia-400' },
@@ -355,6 +372,124 @@ export function describeDespawn(
 }
 
 // ---------------------------------------------------------------------------
+// Attachments and contents
+// ---------------------------------------------------------------------------
+
+/** How many of a container's items the finder lists; the rest are only counted. */
+export const CARGO_PREVIEW_MAX = 5;
+
+const classList = (value: unknown): string[] =>
+  (Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string' && v !== '') : []);
+
+const countOrNull = (value: unknown): number | null =>
+  (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null);
+
+/**
+ * Settle the four attachment / cargo fields of an item as it comes off the wire.
+ *
+ * A backend or mod from before they existed omits all four, and that has to read
+ * as "nothing attached, not a container" — never as an empty container, which is a
+ * claim about the object. A count can only be raised to meet its own list: a list
+ * of three with a count of one is three.
+ */
+export function normalizeFoundItem(raw: FoundItem): FoundItem {
+  const loose = raw as unknown as Record<string, unknown>;
+  const attachments = classList(loose.attachments);
+  const cargo = classList(loose.cargo).slice(0, CARGO_PREVIEW_MAX);
+  const cargoCount = countOrNull(loose.cargoCount);
+  return {
+    ...raw,
+    attachments,
+    attachmentCount: Math.max(countOrNull(loose.attachmentCount) ?? 0, attachments.length),
+    cargo,
+    // Items listed without a count: it is evidently a container, of at least these.
+    cargoCount: cargoCount != null ? Math.max(cargoCount, cargo.length) : (cargo.length ? cargo.length : null),
+  };
+}
+
+/** Whether the item holds cargo at all. An EMPTY container is still one. */
+export function isContainerItem(item: Pick<FoundItem, 'cargoCount'>): boolean {
+  return item.cargoCount != null;
+}
+
+/** Attachments the mod counted but did not list — the "+N more" under the list. */
+export function attachmentsNotListed(item: Pick<FoundItem, 'attachments' | 'attachmentCount'>): number {
+  return Math.max(0, item.attachmentCount - item.attachments.length);
+}
+
+/**
+ * The Contents heading: "5 of 23 items" when the list is a preview, "3 items" when
+ * it is the lot, "Empty" for a container with nothing in it. Null for something
+ * that is not a container, which gets no Contents section at all.
+ */
+export function contentsCountText(item: Pick<FoundItem, 'cargo' | 'cargoCount'>): string | null {
+  const total = item.cargoCount;
+  if (total == null) return null;
+  if (total === 0) return 'Empty';
+  const listed = item.cargo.length;
+  return listed > 0 && listed < total ? `${listed} of ${plural(total, 'item')}` : plural(total, 'item');
+}
+
+type ContentCounts = Pick<FoundItem, 'attachmentCount' | 'cargoCount'>;
+
+/**
+ * One line for a list row or a tooltip: "3 attachments · 23 items inside". Null
+ * when there is nothing to say, so the caller draws no line rather than "0
+ * attachments". An empty container does get a word — that is a finding.
+ */
+export function contentsSummary(item: ContentCounts): string | null {
+  const parts: string[] = [];
+  if (item.attachmentCount > 0) parts.push(plural(item.attachmentCount, 'attachment'));
+  if (item.cargoCount != null) {
+    parts.push(item.cargoCount === 0 ? 'empty' : `${plural(item.cargoCount, 'item')} inside`);
+  }
+  return parts.length ? parts.join(' · ') : null;
+}
+
+/**
+ * The same line for a marker that stands for several items: totals across the
+ * group, said to be totals — "In total: 6 attachments · 23 items inside". Empty
+ * means every container in the group is.
+ */
+export function groupContentsSummary(items: ContentCounts[]): string | null {
+  if (items.length === 0) return null;
+  if (items.length === 1) return contentsSummary(items[0]);
+  let attachmentCount = 0;
+  let cargoCount: number | null = null;
+  for (const i of items) {
+    attachmentCount += i.attachmentCount;
+    if (i.cargoCount != null) cargoCount = (cargoCount ?? 0) + i.cargoCount;
+  }
+  const allEmpty = cargoCount === 0;
+  const parts: string[] = [];
+  if (attachmentCount > 0) parts.push(plural(attachmentCount, 'attachment'));
+  if (cargoCount != null && cargoCount > 0) parts.push(`${plural(cargoCount, 'item')} inside`);
+  if (parts.length === 0) return allEmpty ? 'All empty' : null;
+  if (allEmpty) parts.push('all empty');
+  return `In total: ${parts.join(' · ')}`;
+}
+
+/** A class name with the catalog's display name beside it, when the catalog has one. */
+export interface NamedClass {
+  cls: string;
+  /** The localized name, or null when the catalog does not know the class. */
+  displayName: string | null;
+}
+
+/**
+ * Name a list of classes for display. A display name that merely repeats the
+ * class adds nothing and is dropped, so the row does not say `Nail` twice.
+ */
+export function nameClasses(
+  classes: string[], displayNameFor: (cls: string) => string | null | undefined,
+): NamedClass[] {
+  return classes.map((cls) => {
+    const name = displayNameFor(cls)?.trim();
+    return { cls, displayName: name && name.toLowerCase() !== cls.toLowerCase() ? name : null };
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
 
@@ -387,7 +522,10 @@ export function itemActionLabel(action: ItemActionKind, level?: number | null): 
   return ITEM_ACTION_LABEL[action];
 }
 
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+// A declaration, not a const, so the wording above can use it too.
+function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
 
 export interface ItemActionConfirm {
   title: string;
@@ -447,6 +585,15 @@ export function itemActionConfirm(
     breakdown,
     notes: [],
   };
+}
+
+/** The search itself, in a sentence, for the panel shown while nothing is selected. */
+export function findSummary(found: number, visible: number, markers: number): string {
+  if (found === 0) return 'Nothing found — the server holds no instance of what was searched for.';
+  const drawn = `${plural(markers, 'marker')} on the map`;
+  return visible === found
+    ? `${plural(found, 'item')} found, drawn as ${drawn}.`
+    : `${plural(found, 'item')} found; the filter shows ${visible}, drawn as ${drawn}.`;
 }
 
 /**

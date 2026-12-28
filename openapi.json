@@ -788,7 +788,10 @@
           "rootKind",
           "damageState",
           "origin",
-          "fresh"
+          "fresh",
+          "attachments",
+          "attachmentCount",
+          "cargo"
         ],
         "properties": {
           "id": {
@@ -924,6 +927,35 @@
           "fresh": {
             "type": "boolean",
             "description": "Spawned by the CE this run and not yet held by any player."
+          },
+          "attachments": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_]{1,128}$"
+            },
+            "description": "Classname of each DIRECT attachment of the item (an attachment's own attachments are not listed), as the game spells it. At most 12; `attachmentCount` is the total. Empty when it has none, and always empty from a companion mod older than 1.7.0, which does not report this."
+          },
+          "attachmentCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Total number of direct attachments. Never below `attachments.length`; above it when the list was cut at 12. 0 from a mod older than 1.7.0."
+          },
+          "cargo": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_]{1,128}$"
+            },
+            "description": "Classnames of the first 5 items directly in the item's cargo (a nested container's contents are not listed); repeats are kept. A sample — `cargoCount` is the total. Always empty when `cargoCount` is null."
+          },
+          "cargoCount": {
+            "type": "integer",
+            "nullable": true,
+            "minimum": 0,
+            "description": "Total number of items directly in the item's cargo. 0 is an empty container. Null means there is no container to describe: the item has no cargo space, or the companion mod is older than 1.7.0 and cannot say. Otherwise never below `cargo.length`."
           }
         }
       },

@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import type { FoundItem, ItemActionResult } from '../../src/types/items';
 import {
-  EXPIRE_SOON_SECONDS, describeDespawn, describeSpawn, filterByPlace, formatAge, formatCountdown,
+  CARGO_PREVIEW_MAX, EXPIRE_SOON_SECONDS, attachmentsNotListed, contentsCountText, contentsSummary,
+  describeDespawn, describeLocation, describeSpawn, filterByPlace, findSummary, formatAge,
+  formatCountdown, groupContentsSummary, isContainerItem, nameClasses, normalizeFoundItem,
   groupItems, holderLabel, isDestructiveItemAction, isItemClassName, itemActionConfirm,
   itemFinderMessage, itemPlace, sanitizeItemClasses,
   locationText, mergeItemActionResults, placeCounts, placeSentence, pruneSelection, conditionText,
@@ -42,6 +44,10 @@ function item(over: Partial<FoundItem> = {}): FoundItem {
     bornAt: NOW - 2 * HOUR - 4 * MIN,
     lifetimeRefreshedAgo: null,
     fresh: false,
+    attachments: [],
+    attachmentCount: 0,
+    cargo: [],
+    cargoCount: null,
     ...over,
   };
 }
@@ -95,6 +101,160 @@ describe('where an item is', () => {
     const anon = onPlayer({ holderId: null, holderName: null });
     expect(holderLabel(anon)).toBeNull();
     expect(locationText(anon)).toBe('Carried by a character (AI or body)');
+  });
+
+  it('gives the stat card a holder by name with the steam64 beneath', () => {
+    expect(describeLocation(onPlayer({ where: 'hands' }))).toEqual({
+      text: 'Carried by Alice (in hands)', notes: ['Steam64 76500000000000001'],
+    });
+    // The id is already the text when the name did not resolve: not said twice.
+    expect(describeLocation(onPlayer({ holderName: null }))).toEqual({
+      text: 'Carried by 76500000000000001', notes: [],
+    });
+    expect(describeLocation(onPlayer({ holderId: null, holderName: null })).notes).toEqual([]);
+    // Only a carried item has a holder worth naming.
+    expect(describeLocation(inBarrel({ holderId: '76500000000000001', holderName: 'Alice' }))).toEqual({
+      text: 'In Barrel_Green', notes: [],
+    });
+    expect(describeLocation(item())).toEqual({ text: 'On the ground', notes: [] });
+  });
+});
+
+describe('attachments and contents', () => {
+  /** An item as it comes off the wire, where the four fields may be anything or absent. */
+  const wire = (fields: Record<string, unknown>): FoundItem => {
+    const { attachments, attachmentCount, cargo, cargoCount, ...bare } = item();
+    void attachments; void attachmentCount; void cargo; void cargoCount;
+    return { ...bare, ...fields } as unknown as FoundItem;
+  };
+  const settled = (fields: Record<string, unknown>) => {
+    const { attachments, attachmentCount, cargo, cargoCount } = normalizeFoundItem(wire(fields));
+    return { attachments, attachmentCount, cargo, cargoCount };
+  };
+
+  it('reads an older answer as nothing attached and not a container', () => {
+    expect(settled({})).toEqual({ attachments: [], attachmentCount: 0, cargo: [], cargoCount: null });
+    // Not an EMPTY container — that would be a claim about the object.
+    expect(isContainerItem(normalizeFoundItem(wire({})))).toBe(false);
+  });
+
+  it('keeps what a current answer says, and leaves the rest of the item alone', () => {
+    const raw = wire({
+      attachments: ['M4_OEBttstck', 'ACOGOptic'], attachmentCount: 3,
+      cargo: ['Nail', 'Rag'], cargoCount: 23,
+    });
+    const out = normalizeFoundItem(raw);
+    expect(out.attachments).toEqual(['M4_OEBttstck', 'ACOGOptic']);
+    expect(out.attachmentCount).toBe(3);
+    expect(out.cargo).toEqual(['Nail', 'Rag']);
+    expect(out.cargoCount).toBe(23);
+    expect(out.id).toBe(raw.id);
+    expect(out.pos).toBe(raw.pos);
+  });
+
+  it('tells an empty container from something that is not one', () => {
+    expect(settled({ cargo: [], cargoCount: 0 }).cargoCount).toBe(0);
+    expect(settled({ cargo: [], cargoCount: null }).cargoCount).toBeNull();
+    expect(isContainerItem({ cargoCount: 0 })).toBe(true);
+    expect(isContainerItem({ cargoCount: null })).toBe(false);
+  });
+
+  it('never lets a count fall below its own list, and never lists more than five in cargo', () => {
+    expect(settled({ attachments: ['A', 'B', 'C'], attachmentCount: 1 }).attachmentCount).toBe(3);
+    expect(settled({ attachments: ['A'] }).attachmentCount).toBe(1);
+    const seven = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+    expect(settled({ cargo: seven, cargoCount: 7 })).toMatchObject({
+      cargo: seven.slice(0, CARGO_PREVIEW_MAX), cargoCount: 7,
+    });
+    // Listed but not counted: evidently a container, of at least these.
+    expect(settled({ cargo: ['A', 'B'] }).cargoCount).toBe(2);
+    expect(settled({ cargo: ['A', 'B'], cargoCount: 1 }).cargoCount).toBe(2);
+  });
+
+  it('survives fields of the wrong shape', () => {
+    expect(settled({
+      attachments: 'M4_OEBttstck', attachmentCount: '3', cargo: [null, 7, '', 'Nail'], cargoCount: -1,
+    })).toEqual({ attachments: [], attachmentCount: 0, cargo: ['Nail'], cargoCount: 1 });
+    expect(settled({ attachmentCount: Number.NaN, cargoCount: Number.POSITIVE_INFINITY }))
+      .toEqual({ attachments: [], attachmentCount: 0, cargo: [], cargoCount: null });
+  });
+
+  it('counts the attachments the mod did not list', () => {
+    expect(attachmentsNotListed({ attachments: ['A', 'B'], attachmentCount: 14 })).toBe(12);
+    expect(attachmentsNotListed({ attachments: ['A', 'B'], attachmentCount: 2 })).toBe(0);
+    expect(attachmentsNotListed({ attachments: [], attachmentCount: 0 })).toBe(0);
+  });
+
+  it('heads the contents with how much of it is listed', () => {
+    const five = ['A', 'B', 'C', 'D', 'E'];
+    expect(contentsCountText({ cargo: five, cargoCount: 23 })).toBe('5 of 23 items');
+    expect(contentsCountText({ cargo: five, cargoCount: 5 })).toBe('5 items');
+    expect(contentsCountText({ cargo: ['A'], cargoCount: 1 })).toBe('1 item');
+    expect(contentsCountText({ cargo: [], cargoCount: 0 })).toBe('Empty');
+    // A count with no list (it should not happen) is still just a count.
+    expect(contentsCountText({ cargo: [], cargoCount: 9 })).toBe('9 items');
+    // Not a container: no heading, and so no section.
+    expect(contentsCountText({ cargo: [], cargoCount: null })).toBeNull();
+  });
+
+  it('sums an item up in one line, and says nothing when there is nothing to say', () => {
+    expect(contentsSummary({ attachmentCount: 3, cargoCount: 23 })).toBe('3 attachments · 23 items inside');
+    expect(contentsSummary({ attachmentCount: 1, cargoCount: null })).toBe('1 attachment');
+    expect(contentsSummary({ attachmentCount: 0, cargoCount: 1 })).toBe('1 item inside');
+    expect(contentsSummary({ attachmentCount: 2, cargoCount: 0 })).toBe('2 attachments · empty');
+    // An empty container is a finding; a bare item is not.
+    expect(contentsSummary({ attachmentCount: 0, cargoCount: 0 })).toBe('empty');
+    expect(contentsSummary({ attachmentCount: 0, cargoCount: null })).toBeNull();
+  });
+
+  it('totals a grouped marker, and marks the line as a total', () => {
+    const chest = { attachmentCount: 0, cargoCount: 20 };
+    const rifle = { attachmentCount: 3, cargoCount: null };
+    const bare = { attachmentCount: 0, cargoCount: null };
+    const empty = { attachmentCount: 0, cargoCount: 0 };
+    expect(groupContentsSummary([chest, { attachmentCount: 1, cargoCount: 3 }]))
+      .toBe('In total: 1 attachment · 23 items inside');
+    expect(groupContentsSummary([rifle, rifle, bare])).toBe('In total: 6 attachments');
+    // Empty is said of the group only when every container in it is.
+    expect(groupContentsSummary([empty, empty])).toBe('All empty');
+    expect(groupContentsSummary([empty, chest])).toBe('In total: 20 items inside');
+    expect(groupContentsSummary([{ attachmentCount: 2, cargoCount: 0 }, { attachmentCount: 1, cargoCount: 0 }]))
+      .toBe('In total: 3 attachments · all empty');
+    // One item reads exactly as it would on its own.
+    expect(groupContentsSummary([chest])).toBe('20 items inside');
+    expect(groupContentsSummary([bare, bare])).toBeNull();
+    expect(groupContentsSummary([])).toBeNull();
+  });
+
+  it('names classes from the catalog, falling back to the class itself', () => {
+    const catalog: Record<string, string | null> = { Nail: 'Nails', Rag: ' Rag ', Mystery: null, Blank: '' };
+    const lookup = (cls: string) => catalog[cls];
+    expect(nameClasses(['Nail', 'Rag', 'Mystery', 'Blank', 'Unlisted', 'Nail'], lookup)).toEqual([
+      { cls: 'Nail', displayName: 'Nails' },
+      // A display name that only repeats the class is not shown twice.
+      { cls: 'Rag', displayName: null },
+      { cls: 'Mystery', displayName: null },
+      { cls: 'Blank', displayName: null },
+      { cls: 'Unlisted', displayName: null },
+      // Duplicates stay: two nail boxes are two things in the chest.
+      { cls: 'Nail', displayName: 'Nails' },
+    ]);
+  });
+});
+
+describe('search summary', () => {
+  it('says how many were found and how many markers they make', () => {
+    expect(findSummary(5, 5, 4)).toBe('5 items found, drawn as 4 markers on the map.');
+    expect(findSummary(1, 1, 1)).toBe('1 item found, drawn as 1 marker on the map.');
+  });
+
+  it('says when the filter is hiding some of them', () => {
+    expect(findSummary(5, 4, 3)).toBe('5 items found; the filter shows 4, drawn as 3 markers on the map.');
+    expect(findSummary(5, 0, 0)).toBe('5 items found; the filter shows 0, drawn as 0 markers on the map.');
+  });
+
+  it('says plainly when there is nothing', () => {
+    expect(findSummary(0, 0, 0)).toContain('Nothing found');
   });
 });
 

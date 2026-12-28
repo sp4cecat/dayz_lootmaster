@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Button as AriaButton } from 'react-aria-components';
 import {
   ChevronDown, Gauge, Hourglass, LocateFixed, PackageSearch, TimerReset, Trash2, Wrench, X,
@@ -6,14 +6,18 @@ import {
 import { Button } from '../base/button/button';
 import { Dropdown } from '../base/dropdown/dropdown';
 import { cx } from '@/utils/cx';
+import { useCatalog } from '@/contexts/CatalogContext';
 import type { FoundItem, ItemActionKind } from '@/types/items';
 import { HEALTH_LEVELS, markerColor } from '@/utils/itemCondition';
 import {
-  ITEM_ACTION_LABEL, ITEM_PLACES, ITEM_SLOTS, conditionText, describeDespawn, describeSpawn,
-  formatAge, holderLabel, itemPlace, locationText, placeCounts, quantityText, slotIndex,
-  type ItemFact,
+  ITEM_ACTION_LABEL, ITEM_PLACES, ITEM_SLOTS, attachmentsNotListed, conditionText,
+  contentsCountText, contentsSummary, describeDespawn, describeLocation, describeSpawn,
+  formatAge, locationText, nameClasses, placeCounts, quantityText, slotIndex,
+  type ItemFact, type NamedClass,
 } from '@/utils/itemFinder';
-import { PanelHeader, Row, fmtPos } from './LiveSidePanel';
+// Presentational pieces only — the rail's row and header — so the two screens read
+// alike. Nothing here reaches CF Tools.
+import { PanelHeader, Row, fmtPos } from '../live/LiveSidePanel';
 
 interface ItemFinderPanelProps {
   /** The selected items, resolved against the current results. Never empty. */
@@ -25,17 +29,12 @@ interface ItemFinderPanelProps {
   clockOffset: number;
   /** An action is in flight. */
   busy: boolean;
-  /** The roster id of an online player by steam64, or null when they are not on it. */
-  rosterIdFor: (steam64: string) => string | null;
-  onSelectPlayer: (rosterId: string) => void;
   /** Pan the map to an item. */
   onCentre: (item: FoundItem) => void;
   onRemove: (id: string) => void;
   onClear: () => void;
-  /** Ask for an action on the whole selection. The map owns the confirmation. */
+  /** Ask for an action on the whole selection. The screen owns the confirmation. */
   onAction: (action: ItemActionKind, level?: number) => void;
-  /** The contextual GameLabs panel. */
-  footer?: React.ReactNode;
 }
 
 /** Rows beyond this are summarised: a 2,000-item selection is a number, not a list to read. */
@@ -44,9 +43,9 @@ const LIST_LIMIT = 200;
 /**
  * The present on the backend's clock, re-read once a second.
  *
- * Lives in the stat card rather than in the map so the interval exists only while
- * a single item's card is on screen — a countdown nobody is looking at should not
- * be re-rendering anything.
+ * Lives in the stat card rather than in the screen so the interval exists only
+ * while a single item's card is on screen — a countdown nobody is looking at should
+ * not be re-rendering anything.
  */
 function useServerNow(clockOffset: number): number {
   const [now, setNow] = useState(() => Date.now() + clockOffset);
@@ -59,15 +58,68 @@ function useServerNow(clockOffset: number): number {
   return now;
 }
 
+const SECTION = 'py-1.5 border-b border-gray-100 dark:border-gray-800 last:border-0';
+
 /** A labelled fact whose text may wrap — `Row` truncates to one line, which a sentence cannot survive. */
 function Fact({ label, fact, testId }: { label: string; fact: ItemFact; testId: string }) {
   return (
-    <div className="py-1.5 border-b border-gray-100 dark:border-gray-800 last:border-0" data-testid={testId}>
+    <div className={SECTION} data-testid={testId}>
       <div className="text-xs text-gray-500 dark:text-gray-400">{label}</div>
       <div className="mt-0.5 text-xs font-medium text-gray-900 dark:text-white tabular-nums">{fact.text}</div>
       {fact.notes.map(note => (
         <div key={note} className="mt-0.5 text-[11px] leading-snug text-gray-500 dark:text-gray-400">{note}</div>
       ))}
+    </div>
+  );
+}
+
+/**
+ * A titled list of classes — what is attached to the item, or what is in it. Each
+ * row leads with the catalog's display name and keeps the class beside it, since
+ * the class is what an admin searches for next.
+ */
+function ClassList({ label, summary, rows, more, testId }: {
+  label: string;
+  /** Right-aligned beside the label: a count, "5 of 23 items", "Empty". */
+  summary: string;
+  rows: NamedClass[];
+  /** How many more exist than are listed. */
+  more?: number;
+  testId: string;
+}) {
+  return (
+    <div className={SECTION} data-testid={testId}>
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-xs text-gray-500 dark:text-gray-400">{label}</span>
+        <span className="text-xs font-medium text-gray-900 dark:text-white tabular-nums">{summary}</span>
+      </div>
+      {rows.length > 0 && (
+        <ul className="mt-1 space-y-0.5">
+          {rows.map((row, i) => (
+            // Index keys: the same class can be listed twice, and the list never
+            // reorders within one card.
+            <li key={`${row.cls}:${i}`} className="flex items-baseline justify-between gap-2 min-w-0">
+              {row.displayName ? (
+                <>
+                  <span className="min-w-0 truncate text-xs font-medium text-gray-900 dark:text-white">
+                    {row.displayName}
+                  </span>
+                  <span className="max-w-[50%] shrink-0 truncate font-mono text-[10px] text-gray-500 dark:text-gray-400" title={row.cls}>
+                    {row.cls}
+                  </span>
+                </>
+              ) : (
+                <span className="min-w-0 truncate font-mono text-xs font-medium text-gray-900 dark:text-white" title={row.cls}>
+                  {row.cls}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!!more && more > 0 && (
+        <p className="mt-0.5 text-[11px] text-gray-500 dark:text-gray-400">+{more} more</p>
+      )}
     </div>
   );
 }
@@ -82,46 +134,23 @@ function ConditionDot({ item }: { item: FoundItem }) {
   );
 }
 
-/** Where the item is; a carried item names its holder as a way to jump to them. */
-function Location({ item, rosterIdFor, onSelectPlayer }: {
-  item: FoundItem;
-  rosterIdFor: (steam64: string) => string | null;
-  onSelectPlayer: (rosterId: string) => void;
-}) {
-  const who = holderLabel(item);
-  const rosterId = item.holderId ? rosterIdFor(item.holderId) : null;
-  // An AI or a body has no identity, and a player who has since logged off has no
-  // marker to select — both fall back to plain text.
-  if (itemPlace(item) !== 'carried' || !who || !rosterId) {
-    return <span title={locationText(item)}>{locationText(item)}</span>;
-  }
-  return (
-    <span>
-      Carried by{' '}
-      <button
-        type="button"
-        data-testid="item-holder"
-        onClick={() => onSelectPlayer(rosterId)}
-        className="font-medium text-primary-600 hover:underline dark:text-primary-400"
-        title="Select this player on the map"
-      >
-        {who}
-      </button>
-      {item.where === 'hands' ? ' (in hands)' : ''}
-    </span>
-  );
-}
-
-function StatCard({ item, serverStartedAt, clockOffset, rosterIdFor, onSelectPlayer, onCentre }: {
+function StatCard({ item, serverStartedAt, clockOffset, onCentre }: {
   item: FoundItem;
   serverStartedAt: number | null;
   clockOffset: number;
-  rosterIdFor: (steam64: string) => string | null;
-  onSelectPlayer: (rosterId: string) => void;
   onCentre: (item: FoundItem) => void;
 }) {
   const now = useServerNow(clockOffset);
+  const { displayNameFor } = useCatalog();
   const quantity = quantityText(item);
+  const attachments = useMemo(
+    () => nameClasses(item.attachments, displayNameFor),
+    [item.attachments, displayNameFor],
+  );
+  const cargo = useMemo(() => nameClasses(item.cargo, displayNameFor), [item.cargo, displayNameFor]);
+  // Null for anything that is not a container — which then has no Contents at all,
+  // as opposed to a container that is empty.
+  const contents = contentsCountText(item);
   return (
     <div data-testid="item-stat-card">
       <Row label="Class"><span className="font-mono">{item.cls}</span></Row>
@@ -132,9 +161,8 @@ function StatCard({ item, serverStartedAt, clockOffset, rosterIdFor, onSelectPla
         </span>
       </Row>
       {quantity && <Row label="Quantity">{quantity}</Row>}
-      <Row label="Location">
-        <Location item={item} rosterIdFor={rosterIdFor} onSelectPlayer={onSelectPlayer} />
-      </Row>
+      {/* Plain text: there are no player markers on this map to jump to. */}
+      <Fact label="Location" testId="item-location" fact={describeLocation(item)} />
       <Row label="Position">
         <button
           type="button"
@@ -146,6 +174,18 @@ function StatCard({ item, serverStartedAt, clockOffset, rosterIdFor, onSelectPla
           {fmtPos(item.pos)}
         </button>
       </Row>
+      {item.attachmentCount > 0 && (
+        <ClassList
+          label="Attachments"
+          testId="item-attachments"
+          summary={String(item.attachmentCount)}
+          rows={attachments}
+          more={attachmentsNotListed(item)}
+        />
+      )}
+      {contents && (
+        <ClassList label="Contents" testId="item-contents" summary={contents} rows={cargo} />
+      )}
       <Fact label="Spawned" testId="item-spawned" fact={describeSpawn(item, now, serverStartedAt)} />
       <Fact label="Despawns in" testId="item-despawn" fact={describeDespawn(item, now)} />
       <Row label="Configured lifetime">
@@ -168,9 +208,13 @@ function SelectionList({ items, classes, onRemove, onCentre }: {
       {ITEM_PLACES.map(({ key, label }) => (
         <Row key={key} label={label}>{counts[key]}</Row>
       ))}
-      <ul className="mt-2 max-h-64 overflow-y-auto rounded-lg border border-gray-200 divide-y divide-gray-100 bg-white dark:border-gray-800 dark:divide-gray-800 dark:bg-gray-950/40">
+      {/* No height cap or scroll of its own: the panel body is the one scroller, so
+          the list uses whatever the rail has rather than a window inside it. */}
+      <ul className="mt-2 rounded-lg border border-gray-200 divide-y divide-gray-100 bg-white dark:border-gray-800 dark:divide-gray-800 dark:bg-gray-950/40">
         {shown.map((item) => {
           const name = item.displayName || item.cls;
+          // A count, never the lists: the row is one of up to two hundred.
+          const holds = contentsSummary(item);
           return (
             <li key={item.id} data-testid="item-selection-row" className="flex items-center gap-2 px-2 py-1.5">
               <span
@@ -187,6 +231,14 @@ function SelectionList({ items, classes, onRemove, onCentre }: {
                 <span className="block truncate text-[11px] text-gray-500 dark:text-gray-400">
                   {locationText(item)} · {conditionText(item)}
                 </span>
+                {holds && (
+                  <span
+                    data-testid="item-selection-contents"
+                    className="block truncate text-[11px] text-gray-500 dark:text-gray-400"
+                  >
+                    {holds}
+                  </span>
+                )}
               </button>
               <ConditionDot item={item} />
               <button
@@ -284,16 +336,17 @@ function ItemActionsBar({ count, busy, onAction }: {
 }
 
 /**
- * The item finder's selection, in the Live map's right rail.
+ * The item finder's selection, in the screen's right rail.
  *
- * One item is a stat card — what it is, what state it is in, when it appeared and
- * when it goes. Several are a list to prune. Either way the same action bar acts on
- * the whole selection, and nothing destructive fires from here: the panel only
- * asks, and the map decides whether a confirmation stands in the way.
+ * One item is a stat card — what it is, what state it is in, what is on and in it,
+ * when it appeared and when it goes. Several are a list to prune. Either way the
+ * same action bar acts on the whole selection, and nothing destructive fires from
+ * here: the panel only asks, and the screen decides whether a confirmation stands
+ * in the way.
  */
 export default function ItemFinderPanel({
-  items, classes, serverStartedAt, clockOffset, busy, rosterIdFor,
-  onSelectPlayer, onCentre, onRemove, onClear, onAction, footer,
+  items, classes, serverStartedAt, clockOffset, busy,
+  onCentre, onRemove, onClear, onAction,
 }: ItemFinderPanelProps) {
   const single = items.length === 1 ? items[0] : null;
   const title = single
@@ -305,7 +358,7 @@ export default function ItemFinderPanel({
       <div className="px-4 pt-4 shrink-0">
         <PanelHeader icon={PackageSearch} title={title} onClear={onClear} />
       </div>
-      <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-3">
         {single ? (
           <StatCard
             // A different item is a fresh card, clock and all.
@@ -313,17 +366,16 @@ export default function ItemFinderPanel({
             item={single}
             serverStartedAt={serverStartedAt}
             clockOffset={clockOffset}
-            rosterIdFor={rosterIdFor}
-            onSelectPlayer={onSelectPlayer}
             onCentre={onCentre}
           />
         ) : (
           <SelectionList items={items} classes={classes} onRemove={onRemove} onCentre={onCentre} />
         )}
-        <div className="mt-3">
-          <ItemActionsBar count={items.length} busy={busy} onAction={onAction} />
-        </div>
-        {footer && <div className="mt-3">{footer}</div>}
+      </div>
+      {/* Pinned under the scroll, so a long card — a rifle's attachments, a crate's
+          contents — never pushes the actions out of reach. */}
+      <div className="shrink-0 border-t border-gray-200 px-4 py-3 dark:border-gray-800">
+        <ItemActionsBar count={items.length} busy={busy} onAction={onAction} />
       </div>
     </div>
   );

@@ -6,8 +6,8 @@ import { useVisibleWindow } from '@/hooks/useVisibleWindow';
 import type { FoundItem } from '@/types/items';
 import { damageLabel, markerColor } from '@/utils/itemCondition';
 import {
-  ITEM_SLOTS, itemPlace, locationText, placeCounts, placeSentence, slotIndex, worstDamageState,
-  type ItemGroup,
+  ITEM_SLOTS, groupContentsSummary, itemPlace, locationText, placeCounts, placeSentence, slotIndex,
+  worstDamageState, type ItemGroup,
 } from '@/utils/itemFinder';
 
 interface ItemFinderLayerProps {
@@ -32,12 +32,8 @@ interface ItemFinderLayerProps {
  *      the map re-renders none of them;
  *   3. only the marker under the cursor mounts a tooltip.
  *
- * It lives in its OWN overlay, under the live one, so a player dot or a vehicle
- * always wins the click it shares with a pile of loot — and so the results draw
- * whether or not a CF Tools snapshot has arrived.
- *
- * Markers deliberately carry no `data-marker-kind`: that attribute is how the
- * right-click menu resolves a `MarkerSelection`, and an item is not one.
+ * The tooltip stays a summary — where, what condition, how much is on and in it.
+ * The lists themselves belong to the stat card, one click away.
  */
 
 const GLYPH_SHADOW = '[filter:drop-shadow(0_1px_1.5px_rgba(0,0,0,0.85))]';
@@ -72,6 +68,8 @@ const ItemMarker = memo(function ItemMarker({
   const Icon = glyphFor(first);
   const condition = worstDamageState(group.items);
   const name = first.displayName || first.cls;
+  // Only worked out for the one marker that is showing its tooltip.
+  const holds = showTooltip ? groupContentsSummary(group.items) : null;
 
   return (
     <button
@@ -133,6 +131,11 @@ const ItemMarker = memo(function ItemMarker({
           <span className="block text-[9px] text-gray-300 leading-tight">
             {count > 1 ? `Worst condition: ${damageLabel(condition)}` : damageLabel(condition)}
           </span>
+          {holds && (
+            <span data-testid="item-tooltip-contents" className="block text-[9px] text-gray-300 leading-tight">
+              {holds}
+            </span>
+          )}
           <span className="block text-[9px] text-gray-400 leading-tight">
             Shift-click to add to the selection
           </span>

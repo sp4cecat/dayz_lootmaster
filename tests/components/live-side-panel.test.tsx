@@ -302,28 +302,6 @@ describe('LiveSidePanel slots', () => {
     expect(container.querySelector('[data-testid="gl-footer"]')).toBeTruthy();
   });
 
-  it('gives the whole rail and the footer to the itemCard slot', async () => {
-    const container = await renderWith({
-      itemCard: (footer) => <div data-testid="item-slot">2 items selected{footer}</div>,
-      summaryExtra: <div data-testid="extra">ticker</div>,
-    });
-    expect(container.querySelector('[data-testid="item-slot"]')?.textContent).toContain('2 items selected');
-    // Exactly one footer, placed by the slot; and the server summary is gone.
-    expect(container.querySelectorAll('[data-testid="gl-footer"]').length).toBe(1);
-    expect(container.querySelector('[data-testid="extra"]')).toBeNull();
-  });
-
-  // Upstream keeps the two selections exclusive; if both ever arrive, the marker is
-  // the one the rest of the map is acting on.
-  it('lets a marker selection win over the itemCard slot', async () => {
-    const container = await renderWith({
-      selection: { kind: 'player', id: 's-1' },
-      itemCard: () => <div data-testid="item-slot">items</div>,
-    });
-    expect(container.querySelector('[data-testid="item-slot"]')).toBeNull();
-    expect(container.textContent).toContain('Recorded bans');
-  });
-
   it('renders summaryExtra in the no-selection state only', async () => {
     const summary = await renderWith({ summaryExtra: <div data-testid="extra">ticker</div> });
     expect(summary.querySelector('[data-testid="extra"]')).toBeTruthy();

@@ -25,14 +25,6 @@ interface LiveSidePanelProps {
    * loadout list) can size itself; the built-in card stays as the fallback.
    */
   playerCard?: (player: LivePlayer, footer?: React.ReactNode) => React.ReactNode;
-  /**
-   * The item finder's selection card. Passed only while found items are selected,
-   * and then it takes the whole rail, exactly as `playerCard` does: it gets the
-   * footer and owns where it goes. Item selection is the map's own state, kept out
-   * of `selection` on purpose — an 'item' kind would fall through every branch
-   * below and land in the server summary.
-   */
-  itemCard?: (footer?: React.ReactNode) => React.ReactNode;
   /** Rendered below every panel state (e.g. the contextual GameLabs action panel). */
   footer?: React.ReactNode;
   /** Rendered under the layer counts in the no-selection summary. */
@@ -236,18 +228,8 @@ function TerritoryUnavailable({ hasLabel }: { hasLabel: boolean }) {
  * `playerActions` slot so the panel itself stays presentational.
  */
 export default function LiveSidePanel({
-  snapshot, status, selection, onClearSelection, playerActions, playerCard, itemCard, footer, summaryExtra, flags,
+  snapshot, status, selection, onClearSelection, playerActions, playerCard, footer, summaryExtra, flags,
 }: LiveSidePanelProps) {
-  // Found items and a marker selection are mutually exclusive upstream; if both ever
-  // arrive, the marker wins, since it is the one the rest of the map is acting on.
-  if (itemCard && !selection) {
-    return (
-      <div className={cx(RAIL, 'flex flex-col')}>
-        {itemCard(footer)}
-      </div>
-    );
-  }
-
   const findPlayer = (id: string): LivePlayer | undefined =>
     snapshot?.players?.items.find(p => livePlayerId(p) === id);
   const findVehicle = (id: string): LiveVehicle | undefined =>
