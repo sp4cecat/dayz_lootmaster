@@ -274,10 +274,45 @@ export function modConnected() {
 // eslint-disable-next-line no-undef
 const COMMAND_TTL_MS = Number(process.env.DAYZ_COMMAND_TTL_MS || 5 * 60 * 1000);
 const COMMAND_MAX = 1000;
+
+// A command that was handed to the mod and never acknowledged. Nothing is waiting on
+// it any more (the longest HTTP waiter gives up after 20 s) and nothing will ever
+// complete it, so without an age limit every lost ack is a permanent entry. Generous
+// on purpose: a late ack for an evicted command is answered 404, and an hour is far
+// beyond any round trip the mod can still be in the middle of.
+// eslint-disable-next-line no-undef
+const COMMAND_ORPHAN_MS = Number(process.env.DAYZ_COMMAND_ORPHAN_MS || 60 * 60 * 1000);
+
+/** The result an undelivered command is completed with once its time has passed. */
+export const COMMAND_EXPIRED = 'expired';
+
+// Complete a pending command whose delivery window has closed, so it can never be
+// handed to the mod. Returns true when the command is (now) expired.
+//
+// `ackedAt` is set to the expiry instant rather than to "now": the command stopped
+// being deliverable at that moment whether or not anything was looking, and eviction
+// is measured from it.
+function expireIfDue(cmd, at = now()) {
+    if (cmd.status !== 'pending' || !cmd.expiresAt || at < cmd.expiresAt) return false;
+    cmd.status = 'done';
+    cmd.result = COMMAND_EXPIRED;
+    cmd.ackedAt = cmd.expiresAt;
+    return true;
+}
+
 function pruneCommands() {
-    const cutoff = now() - COMMAND_TTL_MS;
+    const at = now();
+    const cutoff = at - COMMAND_TTL_MS;
+    const orphanCutoff = at - COMMAND_ORPHAN_MS;
     for (const [id, cmd] of commands) {
+        // An expired command is completed here first, then ages out by the same
+        // rule as any other finished one — it is NOT deleted the instant it expires,
+        // because its HTTP waiter may still be polling and has to be able to read
+        // "expired" rather than find nothing and report an ambiguous timeout.
+        expireIfDue(cmd, at);
         if (cmd.status === 'done' && cmd.ackedAt && cmd.ackedAt < cutoff) {
+            commands.delete(id);
+        } else if (cmd.status === 'sent' && cmd.sentAt && cmd.sentAt < orphanCutoff) {
             commands.delete(id);
         }
     }
@@ -293,16 +328,30 @@ function pruneCommands() {
     }
 }
 
-export function enqueueCommand(type, args) {
+/**
+ * Queue a command for the mod's next poll.
+ *
+ * `opts.ttlMs` bounds how long the command stays deliverable. Without it a command
+ * waits for the mod indefinitely — which is what the original callers rely on, and
+ * also means one whose HTTP waiter has long since timed out still fires when the mod
+ * reconnects. That is tolerable for a broadcast and is not for a bulk delete, so any
+ * command that changes the world on an operator's say-so should pass a ttl: past it
+ * the command is completed as `'expired'` and never reaches the game.
+ */
+export function enqueueCommand(type, args, opts) {
     pruneCommands();
     const id = ++commandSeq;
+    const createdAt = now();
+    const ttlMs = Number(opts && opts.ttlMs);
     const cmd = {
         id,
         type,
         args: args || {},
         status: 'pending',
         result: null,
-        createdAt: now(),
+        createdAt,
+        // 0 = never expires (the pre-ttl behaviour every existing caller gets).
+        expiresAt: Number.isFinite(ttlMs) && ttlMs > 0 ? createdAt + ttlMs : 0,
         sentAt: 0,
         ackedAt: 0,
     };
@@ -311,14 +360,17 @@ export function enqueueCommand(type, args) {
 }
 
 // Returns pending commands and marks them sent. The mod calls this on its poll.
+// A command past its expiry is completed as 'expired' instead of being returned:
+// the operator who asked for it was told long ago that it did not happen.
 export function takePendingCommands() {
     const pending = [];
+    const at = now();
     for (const cmd of commands.values()) {
-        if (cmd.status === 'pending') {
-            cmd.status = 'sent';
-            cmd.sentAt = now();
-            pending.push({ id: cmd.id, type: cmd.type, args: cmd.args });
-        }
+        if (cmd.status !== 'pending') continue;
+        if (expireIfDue(cmd, at)) continue;
+        cmd.status = 'sent';
+        cmd.sentAt = at;
+        pending.push({ id: cmd.id, type: cmd.type, args: cmd.args });
     }
     return pending;
 }
@@ -332,8 +384,37 @@ export function ackCommand(id, result) {
     return true;
 }
 
+// Reading a command applies its expiry too, so a waiter polling this sees
+// done/'expired' the moment the window closes instead of only after the mod's next
+// poll — which, when the mod is gone, never comes.
 export function getCommand(id) {
-    return commands.get(Number(id)) || null;
+    const cmd = commands.get(Number(id));
+    if (!cmd) return null;
+    expireIfDue(cmd);
+    return cmd;
+}
+
+/**
+ * Withdraw a command that has not been handed to the mod yet. Returns true when it
+ * was still pending — i.e. it is now guaranteed never to run — and false when it had
+ * already been sent (or is unknown), in which case its outcome is simply not known.
+ *
+ * This is what lets a timed-out action route tell "the mod never saw it" from "the
+ * mod has it and has not answered": the two deserve very different error messages.
+ */
+export function cancelCommand(id) {
+    const cmd = commands.get(Number(id));
+    if (!cmd || cmd.status !== 'pending') return false;
+    cmd.status = 'done';
+    cmd.result = COMMAND_EXPIRED;
+    cmd.ackedAt = now();
+    return true;
+}
+
+/** Test seam: the queue is a module singleton, so cases must be able to empty it. */
+export function _resetCommandsForTest() {
+    commands.clear();
+    commandSeq = 0;
 }
 
 export function listCommands() {

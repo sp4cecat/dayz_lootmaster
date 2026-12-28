@@ -3,7 +3,7 @@
   "info": {
     "title": "spacecat DayZ Server API",
     "version": "1.0.0",
-    "description": "Localhost-only REST API for a running DayZ server. Two capabilities: (1) on-demand scans of spawned world items in a region (GET /items, /items/near/{playerId}), and (2) mod-facing ingest endpoints the companion Enforce Script mod pushes to / polls (POST /ingest/snapshot, POST /ingest/catalog, GET /ingest/commands, POST /ingest/commands/ack). Bound to 127.0.0.1 only, no authentication by design.\n\nItem scans are synchronous round-trips that enqueue a command and wait for the mod to sweep the region; they return 503 when the mod is not connected. Live remaining-TTL is not exposed by the engine, so lifetimeMax is the configured CE lifetime."
+    "description": "Localhost-only REST API for a running DayZ server. Three capabilities: (1) on-demand scans of spawned world items in a region (GET /items, /items/near/{playerId}), (2) a map-wide item finder with bulk actions (GET /api/items/find, POST /api/items/action; companion mod 1.6.0 or newer), and (3) mod-facing ingest endpoints the companion Enforce Script mod pushes to / polls (POST /ingest/snapshot, POST /ingest/catalog, GET /ingest/commands, POST /ingest/commands/ack). Bound to 127.0.0.1 only, no authentication by design.\n\nItem scans and finder calls are synchronous round-trips that enqueue a command and wait for the mod to answer; they return 503 when the mod is not connected. None of these routes needs an X-Profile-ID: their source is the mod, not a server profile.\n\nThe region scan reports only lifetimeMax, the configured CE lifetime. The live remaining lifetime IS available from the engine (EntityAI.GetLifetime()) and the finder reports it as `lifetime` / `expiresAt`."
   },
   "servers": [
     {
@@ -28,7 +28,7 @@
           "map"
         ],
         "summary": "On-demand scan of spawned world items in a region",
-        "description": "Enqueues a scanItems command; the mod sweeps GetObjectsAtPosition3D around (x,z) at terrain height and posts back each ItemBase's class, displayName, position, damage state, and lifetimeMax. Synchronous round-trip (waits for the mod, ~2-4s). Region-scoped only (radius <= 200 m) — DayZ has no performant map-wide item enumeration. Live remaining-TTL is not exposed by the engine; lifetimeMax is the configured CE lifetime.",
+        "description": "Enqueues a scanItems command; the mod sweeps GetObjectsAtPosition3D around (x,z) at terrain height and posts back each ItemBase's class, displayName, position, damage state, and lifetimeMax. Synchronous round-trip (waits for the mod, ~2-4s). Region-scoped only (radius <= 200 m), with no classname filter and no per-item id — for \"where is every X\" use GET /api/items/find, which reads the mod's item index instead of sweeping the world. lifetimeMax is the configured CE lifetime; this scan does not report the time an item has left (the finder does).",
         "operationId": "getItems",
         "parameters": [
           {
@@ -170,6 +170,179 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/items/find": {
+      "get": {
+        "tags": [
+          "map"
+        ],
+        "summary": "Find every live item of one or two classes, map-wide",
+        "description": "Enqueues a findItems command and waits (up to 10 s) for the mod to answer from its item index. Returns each instance wherever it is — on the ground, in a container or vehicle, or on a character — positioned at its hierarchy root, with its condition, remaining lifetime and how it came to exist. Needs companion mod 1.6.0 or newer; no X-Profile-ID. The result is a point-in-time answer: `at` anchors every time in it, and `session` must be sent back with any action on these items.",
+        "operationId": "findItems",
+        "parameters": [
+          {
+            "name": "cls",
+            "in": "query",
+            "required": true,
+            "style": "form",
+            "explode": true,
+            "schema": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_]{1,128}$"
+              }
+            },
+            "description": "Classname to search for; repeat for a second (?cls=A&cls=B). Trimmed and de-duplicated case-insensitively. `classes` in the response keeps this order and spelling."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The items found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFindResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No class, more than two distinct classes, or a value that is not a classname.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "reason `unsupported` (the companion mod is older than 1.6.0) or `disabled` (its item index is switched off).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFinderError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "reason `bad_response`: the mod answered in a form this build does not understand.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFinderError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "reason `mod_offline`: mod not connected.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFinderError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "reason `timeout`: the mod did not respond in time; retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFinderError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/items/action": {
+      "post": {
+        "tags": [
+          "map"
+        ],
+        "summary": "Apply one action to a selected set of found items",
+        "description": "Enqueues an itemAction command and waits (up to 20 s) for the mod to run it; the mod applies it across simulation frames and answers once, at the end. CHANGES THE GAME WORLD, so every failure is a real status code and the ways of not getting an answer are kept apart: 409 `expired` means the command never reached the mod and nothing changed; 504 `timeout` means the mod has the command and has not answered, so it may or may not have been applied — check before retrying. A command is only deliverable for 15 s: one the mod did not collect in that time is withdrawn and can never fire later. Every action that changed at least one item is written to the action log as one `admin_item` row. Needs companion mod 1.6.0 or newer; no X-Profile-ID.",
+        "operationId": "itemAction",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ItemActionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The job ran. Read the counts: `ok` is false when anything failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemActionResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body, unknown action, missing session, no targets or more than 500, a target without a classname and positive integer iid, more than two distinct classes, a missing or out-of-range level for setHealthLevel, or a non-numeric seconds for expire.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing was changed. reason `stale_session` (the game server restarted since the search — search again), `expired` (the mod did not collect the command in time), `unsupported` (mod older than 1.6.0, or one without this action) or `disabled` (item index switched off).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFinderError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "reason `bad_response`: the mod answered unintelligibly. The action may or may not have been applied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFinderError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "reason `mod_offline`: mod not connected.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFinderError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "reason `timeout`: the mod did not acknowledge in time. The action may or may not have been applied — check before retrying.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemFinderError"
                 }
               }
             }
@@ -464,7 +637,7 @@
           },
           "lifetimeMax": {
             "type": "number",
-            "description": "Configured CE lifetime in seconds (types.xml <lifetime>). NOT the live remaining TTL, which the engine does not expose."
+            "description": "Configured CE lifetime in seconds (types.xml <lifetime>). NOT the live remaining TTL, which this scan does not report — see FoundItem.lifetime."
           }
         }
       },
@@ -550,6 +723,404 @@
           },
           "result": {
             "description": "Any JSON value; recorded as the command result."
+          },
+          "find": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "findItems answer (mod 1.6.0). Takes precedence over every other key. See openapi-ingest.json FindResult."
+          },
+          "itemAction": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "itemAction answer (mod 1.6.0). See openapi-ingest.json ItemActionResult."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "scanItems answer."
+          },
+          "restore": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "restorePlayer answer."
+          }
+        },
+        "description": "One of find / itemAction / items / restore / result is recorded as the command's result, checked in that order. Bodies over 4 MB are refused with 413."
+      },
+      "ItemFinderError": {
+        "type": "object",
+        "required": [
+          "error",
+          "reason"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "Operator-facing sentence."
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "mod_offline",
+              "timeout",
+              "unsupported",
+              "disabled",
+              "stale_session",
+              "expired",
+              "bad_response"
+            ],
+            "description": "Machine-readable cause. mod_offline (503): no recent push from the mod. timeout (504): the mod has the command and has not answered — for an action, it may or may not have been applied. unsupported (409): the companion mod is older than 1.6.0, or does not implement this action. disabled (409): the mod's item index is switched off. stale_session (409, action only): the game server restarted since the search; search again. expired (409, action only): the command was withdrawn before the mod picked it up — nothing was changed. bad_response (502): the mod answered in a form this build does not understand."
+          }
+        }
+      },
+      "FoundItem": {
+        "type": "object",
+        "description": "One live instance of a searched class. Every unknown is null — the mod's -1 / \"\" sentinels are collapsed before this leaves the backend. An item is reported wherever it is, so position and lifetime describe its HIERARCHY ROOT: the outermost thing it is inside, or itself when it lies on the ground.",
+        "required": [
+          "id",
+          "iid",
+          "cls",
+          "pos",
+          "where",
+          "rootKind",
+          "damageState",
+          "origin",
+          "fresh"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "\"<session>:<iid>\". Unique across server runs; use as the selection key."
+          },
+          "iid": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The mod's run-local item id; what an action addresses. Restarts at 1 every mission run, hence `session`."
+          },
+          "cls": {
+            "type": "string",
+            "description": "Classname, spelled as in the request — always equal to one of `classes[].cls`."
+          },
+          "displayName": {
+            "type": "string",
+            "nullable": true,
+            "description": "From the item catalog; null until the mod has pushed it."
+          },
+          "pos": {
+            "$ref": "#/components/schemas/Position"
+          },
+          "where": {
+            "type": "string",
+            "enum": [
+              "ground",
+              "cargo",
+              "attachment",
+              "hands"
+            ],
+            "description": "How the item sits in its immediate parent."
+          },
+          "rootKind": {
+            "type": "string",
+            "enum": [
+              "self",
+              "container",
+              "vehicle",
+              "player"
+            ],
+            "description": "What the hierarchy root is. `player` includes AI and bodies, which have null holderId/holderName."
+          },
+          "rootCls": {
+            "type": "string",
+            "nullable": true,
+            "description": "Classname of the root; null when rootKind is `self`."
+          },
+          "holderId": {
+            "type": "string",
+            "nullable": true,
+            "description": "steam64 of the carrying player; null when not on a player, or on a character with no identity."
+          },
+          "holderName": {
+            "type": "string",
+            "nullable": true
+          },
+          "health01": {
+            "type": "number",
+            "nullable": true,
+            "minimum": 0,
+            "maximum": 1
+          },
+          "healthLevel": {
+            "type": "integer",
+            "nullable": true,
+            "enum": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              null
+            ],
+            "description": "0=pristine .. 4=ruined."
+          },
+          "damageState": {
+            "type": "string",
+            "enum": [
+              "pristine",
+              "worn",
+              "damaged",
+              "badly_damaged",
+              "ruined",
+              "unknown"
+            ],
+            "description": "healthLevel in words; `unknown` when healthLevel is null (never derived from health01)."
+          },
+          "quantity": {
+            "type": "number",
+            "nullable": true,
+            "description": "Ammo count for a magazine, quantity otherwise; null when the item has no quantity concept."
+          },
+          "quantityMax": {
+            "type": "number",
+            "nullable": true
+          },
+          "lifetime": {
+            "type": "number",
+            "nullable": true,
+            "description": "Seconds of CE lifetime the ROOT had left at `at`. Null when it does not apply — chiefly an item carried by a character, which does not count down."
+          },
+          "lifetimeMax": {
+            "type": "number",
+            "nullable": true,
+            "description": "The root's configured lifetime in seconds."
+          },
+          "expiresAt": {
+            "type": "integer",
+            "nullable": true,
+            "description": "ms epoch on the backend's clock: at + lifetime. Count down against `at`, not the browser's clock."
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "ce",
+              "storage",
+              "character",
+              "script"
+            ],
+            "description": "How the entity came to exist this run. ce: spawned by the Central Economy. storage: loaded from world persistence at server startup. character: loaded from persistence later in the run — a character's inventory at login. script: created by a script (admin tool, trader, crafting), and the fallback for any value this build does not recognise."
+          },
+          "bornAt": {
+            "type": "integer",
+            "nullable": true,
+            "description": "ms epoch the entity was instantiated in the current run, for every origin; null only when unknown. That is the item's creation for `ce` and `script`; for `storage` it is roughly the server start and for `character` the login — the item itself is older by an unknown amount."
+          },
+          "lifetimeRefreshedAgo": {
+            "type": "number",
+            "nullable": true,
+            "description": "Seconds since the lifetime was last at its maximum (lifetimeMax - lifetime), when both are known and the difference is not negative. The only age signal that survives a restart."
+          },
+          "fresh": {
+            "type": "boolean",
+            "description": "Spawned by the CE this run and not yet held by any player."
+          }
+        }
+      },
+      "ItemFindClass": {
+        "type": "object",
+        "required": [
+          "cls",
+          "total",
+          "shown",
+          "truncated"
+        ],
+        "properties": {
+          "cls": {
+            "type": "string",
+            "description": "As spelled in the request."
+          },
+          "total": {
+            "type": "integer",
+            "description": "Live items of this class on the server. Never below `shown`."
+          },
+          "shown": {
+            "type": "integer",
+            "description": "How many of them are in `items`."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "total > shown: the mod's per-class cap (itemFindMax) cut the list, or rows were unusable and dropped."
+          }
+        }
+      },
+      "ItemFindResult": {
+        "type": "object",
+        "required": [
+          "session",
+          "at",
+          "classes",
+          "items"
+        ],
+        "properties": {
+          "session": {
+            "type": "string",
+            "description": "The game server's mission run. Send it back with any action on these items."
+          },
+          "at": {
+            "type": "integer",
+            "description": "ms epoch the mod's answer was received; the anchor for every time in this response."
+          },
+          "serverStartedAt": {
+            "type": "integer",
+            "nullable": true,
+            "description": "ms epoch the game server's mission started (at - uptime); null when unknown. The lower bound on the age of any `storage` item."
+          },
+          "classes": {
+            "type": "array",
+            "description": "One entry per requested class, in request order — including a class that matched nothing.",
+            "items": {
+              "$ref": "#/components/schemas/ItemFindClass"
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundItem"
+            }
+          }
+        }
+      },
+      "ItemActionRequest": {
+        "type": "object",
+        "required": [
+          "action",
+          "session",
+          "targets"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "resetLifetime",
+              "repair",
+              "delete",
+              "expire",
+              "setHealthLevel"
+            ],
+            "description": "resetLifetime: restore the CE lifetime to its configured maximum. repair: full health. setHealthLevel: force the damage level in `level`. delete: remove the item. expire: set the remaining lifetime to `seconds` — applies only to items lying on the ground; anything inside a container, vehicle or character reports `skipped`."
+          },
+          "session": {
+            "type": "string",
+            "description": "ItemFindResult.session of the search the targets came from."
+          },
+          "targets": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 500,
+            "description": "At most 2 distinct classes. A repeated iid counts once.",
+            "items": {
+              "type": "object",
+              "required": [
+                "cls",
+                "iid"
+              ],
+              "properties": {
+                "cls": {
+                  "type": "string"
+                },
+                "iid": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          "level": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4,
+            "description": "Required for setHealthLevel (0 pristine .. 4 ruined); ignored otherwise."
+          },
+          "seconds": {
+            "type": "number",
+            "default": 60,
+            "minimum": 10,
+            "maximum": 86400,
+            "description": "expire only. Out-of-range values are clamped, not refused; a non-number is refused."
+          }
+        }
+      },
+      "ItemActionResult": {
+        "type": "object",
+        "description": "done + missing + skipped + failed always equals requested: the counts are derived from `results`, not from the mod's own counters.",
+        "required": [
+          "ok",
+          "action",
+          "requested",
+          "done",
+          "missing",
+          "skipped",
+          "failed",
+          "unreported",
+          "results"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "The mod reported the job as ok and nothing failed. Missing and skipped items do not make it false."
+          },
+          "action": {
+            "type": "string"
+          },
+          "requested": {
+            "type": "integer",
+            "description": "Distinct iids asked for."
+          },
+          "done": {
+            "type": "integer",
+            "description": "Items changed."
+          },
+          "missing": {
+            "type": "integer",
+            "description": "Items that no longer exist — despawned, consumed or already deleted since the search. The expected outcome of acting on an old search, not a failure."
+          },
+          "skipped": {
+            "type": "integer",
+            "description": "Items the action does not apply to (expire on an item that is not on the ground)."
+          },
+          "failed": {
+            "type": "integer",
+            "description": "Items the engine refused, plus any the mod's answer did not account for (see unreported)."
+          },
+          "unreported": {
+            "type": "integer",
+            "description": "How many of `failed` are items the mod's answer said nothing about. They are not confirmed changed and not confirmed untouched; every action is safe to repeat. 0 in normal operation."
+          },
+          "results": {
+            "type": "array",
+            "description": "One entry per requested iid, in request order.",
+            "items": {
+              "type": "object",
+              "required": [
+                "iid",
+                "status"
+              ],
+              "properties": {
+                "iid": {
+                  "type": "integer"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "missing",
+                    "skipped",
+                    "failed"
+                  ]
+                }
+              }
+            }
           }
         }
       }

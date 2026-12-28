@@ -11,26 +11,14 @@ import { cx } from '@/utils/cx';
 import { useMapMetadata } from '../hooks/useMapMetadata';
 import { useMapPanZoom } from '@/hooks/useMapPanZoom';
 import { useItemScan } from '../hooks/useItemScan';
-import type { DamageState, ItemInfo } from '../types/items';
+import type { ItemInfo } from '../types/items';
+import { damageColor, markerColor } from '@/utils/itemCondition';
 
 interface ItemScanModalProps {
   onClose: () => void;
   missionName?: string;
   selectedProfileId?: string;
   isPanel?: boolean;
-}
-
-const DAMAGE_COLOR: Record<DamageState, 'success' | 'sky' | 'warning' | 'orange' | 'error' | 'gray'> = {
-  pristine: 'success',
-  worn: 'sky',
-  damaged: 'warning',
-  badly_damaged: 'orange',
-  ruined: 'error',
-  unknown: 'gray',
-};
-
-function damageColor(state?: DamageState) {
-  return (state && DAMAGE_COLOR[state]) || 'gray';
 }
 
 /**
@@ -264,16 +252,4 @@ export default function ItemScanModal({ onClose, missionName, isPanel = false }:
       </div>
     </Modal>
   );
-}
-
-// Raw CSS color for map dots (Badge palette isn't reachable inline).
-function markerColor(state?: DamageState): string {
-  switch (state) {
-    case 'pristine': return '#22c55e';
-    case 'worn': return '#0ea5e9';
-    case 'damaged': return '#eab308';
-    case 'badly_damaged': return '#f97316';
-    case 'ruined': return '#ef4444';
-    default: return '#9ca3af';
-  }
 }

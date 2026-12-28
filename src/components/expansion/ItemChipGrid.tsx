@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/base/button/button';
 import { ComboBox, ComboBoxItem } from '@/components/base/combobox/combobox';
 import { Plus, Trash01, AlertTriangle } from '@untitledui/icons';
@@ -20,6 +20,12 @@ interface ItemChipGridProps {
   emptyText?: string;
   /** Optional helper line under the label. */
   hint?: string;
+  /** Cap on the number of chips. Once reached the picker is disabled until one is removed. */
+  max?: number;
+  /** Add a suggestion the moment it is picked, instead of parking it in the input for the + button. */
+  addOnSelect?: boolean;
+  /** Disable the picker and the chip remove buttons. */
+  disabled?: boolean;
 }
 
 const MAX_SUGGESTIONS = 50;
@@ -33,12 +39,20 @@ const MAX_SUGGESTIONS = 50;
  * (base-building kits, tents, traps, deployable containers). If the mod hasn't reported the flag
  * for any item, it degrades to the full type list and shows an inline note, so the picker is never
  * empty and free entry always works.
+ *
+ * `max` caps the list (the Live map's item finder searches for at most two classes).
  */
 export const ItemChipGrid: React.FC<ItemChipGridProps> = ({
   label, values, onChange, typeOptions, deployableOnly = false, placeholder, emptyText, hint,
+  max, addOnSelect = false, disabled = false,
 }) => {
   const { displayNameFor, deployableNames } = useCatalog();
   const [draft, setDraft] = useState('');
+  /** The class just added by `addOnSelect`, so its echo into the input can be dropped. */
+  const justAdded = useRef<string | null>(null);
+
+  const full = max != null && values.length >= max;
+  const locked = disabled || full;
 
   const deployableAvailable = deployableOnly && deployableNames.size > 0;
 
@@ -64,10 +78,39 @@ export const ItemChipGrid: React.FC<ItemChipGridProps> = ({
     return out;
   }, [draft, sourceNames, values, displayNameFor]);
 
+  /**
+   * Map a combined "<Class> <DisplayName>" back to the bare class.
+   *
+   * Suggestions carry that combined textValue so display names are searchable, and on
+   * selection react-aria pushes the whole of it into the input (the same trap
+   * HierarchicalProperties documents, and what `sanitizeClassName` repairs after the
+   * fact). DayZ classnames never contain a space, so an exact match on
+   * "<firstToken> <its display name>" is a confirmed echo; anything else is free typing
+   * and is left alone.
+   */
+  const bareClass = (value: string): string => {
+    const text = value.trim();
+    const sp = text.indexOf(' ');
+    if (sp < 0) return value;
+    const candidate = text.slice(0, sp);
+    const dn = displayNameFor(candidate);
+    return dn && `${candidate} ${dn}` === text ? candidate : value;
+  };
+
   const addItem = (item: string) => {
-    const trimmed = item.trim();
-    if (trimmed && !values.includes(trimmed)) onChange([...values, trimmed]);
+    const trimmed = bareClass(item).trim();
+    if (trimmed && !values.includes(trimmed) && !full) onChange([...values, trimmed]);
     setDraft('');
+  };
+
+  const onInputChange = (value: string) => {
+    const next = bareClass(value);
+    // react-aria echoes the picked item into the input one render after onSelectionChange.
+    // With addOnSelect it is already a chip, so the echo would just sit there as a
+    // duplicate waiting to be re-added.
+    const echo = justAdded.current !== null && next.trim() === justAdded.current;
+    justAdded.current = null;
+    setDraft(echo ? '' : next);
   };
 
   return (
@@ -95,10 +138,19 @@ export const ItemChipGrid: React.FC<ItemChipGridProps> = ({
             placeholder={placeholder || 'Search items by name or class…'}
             items={suggestions}
             inputValue={draft}
-            onInputChange={setDraft}
+            onInputChange={onInputChange}
             allowsCustomValue
             menuTrigger="focus"
-            onSelectionChange={(key) => { if (key) setDraft(String(key)); }}
+            isDisabled={locked}
+            onSelectionChange={(key) => {
+              if (!key) return;
+              if (addOnSelect) {
+                justAdded.current = String(key);
+                addItem(String(key));
+              } else {
+                setDraft(String(key));
+              }
+            }}
           >
             {(item: { id: string; displayName: string }) => (
               <ComboBoxItem id={item.id} textValue={`${item.id} ${item.displayName}`}>
@@ -108,8 +160,20 @@ export const ItemChipGrid: React.FC<ItemChipGridProps> = ({
             )}
           </ComboBox>
         </div>
-        <Button variant="secondary-gray" icon={Plus} onClick={() => addItem(draft)} className="h-10 shrink-0" />
+        <Button
+          variant="secondary-gray"
+          icon={Plus}
+          onClick={() => addItem(draft)}
+          disabled={locked}
+          aria-label="Add item"
+          className="h-10 shrink-0"
+        />
       </div>
+      {full && !disabled && (
+        <p className="text-xs text-gray-500 dark:text-gray-400">
+          Limit of {max} reached — remove one to add another.
+        </p>
+      )}
 
       <div className="flex flex-wrap gap-2">
         {values.map((v, i) => (
@@ -120,8 +184,10 @@ export const ItemChipGrid: React.FC<ItemChipGridProps> = ({
           >
             {v}
             <button
+              type="button"
               onClick={() => onChange(values.filter((_, j) => j !== i))}
-              className="text-gray-400 hover:text-error-600"
+              disabled={disabled}
+              className="text-gray-400 hover:text-error-600 disabled:cursor-not-allowed disabled:opacity-50"
               aria-label={`Remove ${v}`}
             >
               <Trash01 size={12} />

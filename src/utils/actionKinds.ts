@@ -9,7 +9,7 @@
 
 import {
   Hand, PackageOpen, Archive, Hammer, Trash2, Skull, LogIn, LogOut, RotateCcw,
-  MessageSquareWarning, UserX, Ban, Crosshair, Swords, HeartCrack, Circle, type LucideIcon,
+  MessageSquareWarning, UserX, Ban, Crosshair, Swords, HeartCrack, PackageCheck, Circle, type LucideIcon,
 } from 'lucide-react';
 
 export interface ActionKindStyle {
@@ -62,6 +62,10 @@ const KINDS: Record<string, ActionKindStyle> = {
   warned: { label: 'Warned', icon: MessageSquareWarning, color: '#f59e0b', chip: CHIP.warning },
   kicked: { label: 'Kicked', icon: UserX, color: '#ef4444', chip: CHIP.error },
   banned: { label: 'Banned', icon: Ban, color: '#dc2626', chip: CHIP.error },
+  // Written by the backend, one row per item-finder action an admin applied from the
+  // Live map (reset lifetime, repair, set condition, expire, delete) — an audit
+  // trail, so it carries no player. The detail says which action and how it went.
+  admin_item: { label: 'Admin item action', icon: PackageCheck, color: '#d946ef', chip: CHIP.primary },
 };
 
 const FALLBACK: ActionKindStyle = {

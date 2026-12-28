@@ -36,6 +36,7 @@ import * as lootPolicy from './loot-cycle-config.js';
 import {createRunner as createLootCycleRunner} from './loot-cycle-runner.js';
 import * as lootWebhook from './loot-cycle-webhook.js';
 import {beGuidFor} from './be-guid.js';
+import * as itemFinder from './item-finder.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1535,6 +1536,12 @@ async function handleCatalogRoute(pathname, req, res) {
 // room, so hitting one means something is wrong rather than merely busy.
 const INGEST_EVENTS_MAX_BYTES = 1024 * 1024;
 const INGEST_INVENTORY_MAX_BYTES = 2 * 1024 * 1024;
+// The ack route had no cap at all while its largest body was a 200 m item scan. A
+// map-wide find is the first ack sized by the server's whole item population: two
+// classes at the mod's default cap of 1000 rows each is roughly 700 KB, so 4 MB
+// covers an operator who has raised `itemFindMax` several-fold and still bounds
+// what a runaway index could make this process buffer.
+const INGEST_ACK_MAX_BYTES = 4 * 1024 * 1024;
 
 // Handles the mod-facing /ingest/* routes (write side; no X-Profile-ID). The mod
 // PUSHES snapshots/catalog and POLLS the command queue. Every push MUST get a 2xx
@@ -1618,15 +1625,34 @@ async function handleIngestRoute(pathname, req, res) {
 
     // POST /ingest/commands/ack — a command result (broadcast/kick: result; scanItems: items).
     if (parts.length === 3 && parts[1] === 'commands' && parts[2] === 'ack' && req.method === 'POST') {
-        const body = await parseBody();
-        if (body.id === undefined) { badRequest(res, 'id required'); return true; }
-        // Three ack shapes, one route. scanItems answers with `items`, a rollback
-        // with a `restore` object of per-node counts, and everything else with a
-        // bare `result` string. Checked most-specific-first so a restore's counts
-        // are never flattened to the word "ok".
-        const payload = body.items !== undefined ? body.items
-            : body.restore !== undefined ? body.restore
-                : body.result;
+        let body;
+        try {
+            body = JSON.parse((await readBody(req, INGEST_ACK_MAX_BYTES)) || '{}');
+        } catch (err) {
+            // Refusing an ack loses nothing that was not already lost: the command
+            // stays `sent`, its waiter times out and says so. The mod does not
+            // retry acks, so there is no loop to feed either.
+            if (err.code === 'BODY_TOO_LARGE') {
+                send(res, 413, JSON.stringify({ error: err.message }), { 'Content-Type': 'application/json' });
+            } else {
+                badRequest(res, 'Malformed command ack.');
+            }
+            return true;
+        }
+        if (!body || typeof body !== 'object' || body.id === undefined) { badRequest(res, 'id required'); return true; }
+        // Five ack shapes, one route. findItems answers with a `find` object,
+        // itemAction with an `itemAction` object of per-item statuses, scanItems
+        // with `items`, a rollback with a `restore` object of per-node counts, and
+        // everything else with a bare `result` string. Checked most-specific-first
+        // so a restore's counts are never flattened to the word "ok". The two
+        // object-valued keys added in 1.6.0 must BE objects to count: a null there
+        // is an absent member, and falling through lets `result` speak instead.
+        const isObj = (v) => !!v && typeof v === 'object';
+        const payload = isObj(body.find) ? body.find
+            : isObj(body.itemAction) ? body.itemAction
+                : body.items !== undefined ? body.items
+                    : body.restore !== undefined ? body.restore
+                        : body.result;
         const ok = ingest.ackCommand(body.id, payload);
         send(res, ok ? 200 : 404, JSON.stringify({ ok }), { 'Content-Type': 'application/json' });
         return true;
@@ -1720,6 +1746,188 @@ async function handleItemsRoute(url, req, res) {
             return true;
         }
         await runItemScan(res, Number(player.pos[0]), Number(player.pos[2]), radius);
+        return true;
+    }
+
+    notFound(res);
+    return true;
+}
+
+// ---- Map-wide item finder (companion mod 1.6.0) ----
+// The mod indexes every live item by classname; `findItems` reads that index and
+// `itemAction` changes a chosen set. Request parsing, wire normalisation and the
+// ack summary live in item-finder.js (pure, unit-tested) — what is left here is the
+// queue round trip and turning its outcomes into status codes.
+//
+// Both routes are action-style, not read-style: a search is an explicit operator
+// request for a live answer, so "the mod is not there" is an error to show, not an
+// empty result to render. Same reasoning as /items.
+
+// How long a finder command stays deliverable. This is the hazard the ttl exists
+// for: without it, an action whose HTTP waiter gave up would sit in the queue and
+// fire whenever the mod next polled — a bulk delete landing minutes after the
+// operator was told it had not happened, against whatever now holds those ids.
+// eslint-disable-next-line no-undef
+const ITEM_COMMAND_TTL_MS = Number(process.env.ITEM_COMMAND_TTL_MS || 15000);
+// A find is answered inline on the mod's poll; same budget as the region scan.
+// eslint-disable-next-line no-undef
+const ITEM_FIND_TIMEOUT_MS = Number(process.env.ITEM_FIND_TIMEOUT_MS || 10000);
+// An action is queued mod-side and applied from the sim loop a slice of items per
+// frame, acking only when the whole job is through — so it gets the rollback's
+// budget, and outlasts the ttl so that a command which expired undelivered is
+// reported as exactly that rather than as an ambiguous timeout.
+// eslint-disable-next-line no-undef
+const ITEM_ACTION_TIMEOUT_MS = Number(process.env.ITEM_ACTION_TIMEOUT_MS || 20000);
+// 500 targets is ~20 KB; this is an order of magnitude over it.
+const ITEM_ACTION_MAX_BYTES = 256 * 1024;
+
+const ITEM_FINDER_ERRORS = {
+    mod_offline: 'Mod not connected; the item finder needs the companion mod running on the game server.',
+    unsupported: 'The companion mod on this server does not support the item finder. '
+        + 'It must be version 1.6.0 or newer.',
+    disabled: 'The item index is switched off in the companion mod\'s config (itemIndex), '
+        + 'so there is nothing to search.',
+    stale_session: 'The game server has restarted since this search, so these items can no '
+        + 'longer be identified. Search again.',
+    expired: 'The mod did not pick the action up in time, so it was withdrawn. '
+        + 'Nothing was changed — retry.',
+    bad_response: 'The mod answered in a form this build does not understand.',
+};
+
+const itemFinderError = (res, status, reason, error) =>
+    json(res, status, { error: error || ITEM_FINDER_ERRORS[reason], reason });
+
+/** GET /api/items/find?cls=A&cls=B — every live item of one or two classes. */
+async function handleItemFind(url, res) {
+    const query = itemFinder.parseFindQuery(url.searchParams);
+    if (!query.ok) { badRequest(res, query.error); return; }
+
+    if (!ingest.modConnected()) { itemFinderError(res, 503, 'mod_offline'); return; }
+
+    const cmd = ingest.enqueueCommand('findItems', { classes: query.classes }, { ttlMs: ITEM_COMMAND_TTL_MS });
+    const done = await waitForCommand(cmd.id, ITEM_FIND_TIMEOUT_MS);
+    const timedOut = () => itemFinderError(res, 504, 'timeout', 'The mod did not respond in time; retry.');
+    if (!done) {
+        // Nobody is waiting for the answer any more, so if the mod has not taken
+        // the command yet, spare it the sweep.
+        ingest.cancelCommand(cmd.id);
+        timedOut();
+        return;
+    }
+
+    const kind = itemFinder.classifyFindAck(done.result);
+    if (kind === 'expired') { timedOut(); return; }
+    if (kind === 'unsupported' || kind === 'disabled') { itemFinderError(res, 409, kind); return; }
+
+    const result = kind === 'ok'
+        ? itemFinder.normalizeFindResult(
+            done.result,
+            // The ack's own arrival time, not "now": every duration in the answer
+            // is relative to the moment the mod wrote it.
+            done.ackedAt || Date.now(),
+            (cls) => ingest.getTypeDetail(cls)?.displayName,
+            query.classes,
+        )
+        : null;
+    if (!result) { itemFinderError(res, 502, 'bad_response'); return; }
+    json(res, 200, result);
+}
+
+/**
+ * POST /api/items/action — apply one action to a selected set of found items.
+ *
+ * Changes the game world, so every failure is a real status code, and the three
+ * ways of not getting an answer are kept apart because they mean different things
+ * to someone deciding whether to press the button again:
+ *
+ *   - 409 expired: the command never reached the mod. Nothing changed.
+ *   - 504 timeout: the mod HAS the command and has not answered. Unknown.
+ *   - 502 bad_response: it answered, unintelligibly. Also unknown.
+ */
+async function handleItemAction(req, res) {
+    let body;
+    try {
+        body = JSON.parse((await readBody(req, ITEM_ACTION_MAX_BYTES)) || '{}');
+    } catch {
+        badRequest(res, 'Malformed request body.');
+        return;
+    }
+    const request = itemFinder.validateActionRequest(body);
+    if (!request.ok) { badRequest(res, request.error); return; }
+    const { args } = request;
+
+    if (!ingest.modConnected()) { itemFinderError(res, 503, 'mod_offline'); return; }
+
+    const cmd = ingest.enqueueCommand('itemAction', args, { ttlMs: ITEM_COMMAND_TTL_MS });
+    const done = await waitForCommand(cmd.id, ITEM_ACTION_TIMEOUT_MS);
+    if (!done) {
+        // Still pending means it was never handed over, and cancelling it makes
+        // that permanent — so this branch can promise nothing happened.
+        if (ingest.cancelCommand(cmd.id)) { itemFinderError(res, 409, 'expired'); return; }
+        // Deliberately NOT audited as applied: we do not know whether the mod ran
+        // it. The operator is told to check rather than reassured.
+        itemFinderError(res, 504, 'timeout',
+            'The mod did not acknowledge the action in time. It may or may not have '
+            + 'been applied — check before retrying.');
+        return;
+    }
+
+    const summary = itemFinder.summariseActionAck(done.result, args.iids);
+    const outcome = itemFinder.actionAckOutcome(summary.result);
+    if (outcome === 'bad_response') {
+        itemFinderError(res, 502, outcome,
+            `${ITEM_FINDER_ERRORS.bad_response} The action may or may not have been `
+            + 'applied — check before retrying.');
+        return;
+    }
+    if (outcome !== 'ok') { itemFinderError(res, 409, outcome); return; }
+
+    // One row per action, not per item: "an admin deleted 40 AKMs" is the event.
+    // Only when something actually changed — an action that found every target
+    // already gone did nothing worth a line in the log.
+    if (summary.done > 0) {
+        try {
+            history.recordAction({
+                kind: 'admin_item',
+                cls: args.classes[0],
+                detail: itemFinder.actionAuditDetail(args, summary),
+            });
+        } catch (err) {
+            // The items are already changed; failing the response over the audit
+            // row would tell the operator the opposite of what happened.
+            console.error('Failed to record the item-action audit row:', err);
+        }
+    }
+
+    json(res, 200, {
+        ok: summary.ok,
+        action: args.action,
+        requested: summary.requested,
+        done: summary.done,
+        missing: summary.missing,
+        skipped: summary.skipped,
+        failed: summary.failed,
+        unreported: summary.unreported,
+        results: summary.results,
+    });
+}
+
+// Dispatches /api/items/*. Profile-independent, like /items, /api/catalog and
+// /api/history: the source is the mod, not a server profile. Returns true if it
+// took the request.
+async function handleItemFinderRoute(url, req, res) {
+    const parts = url.pathname.split('/').filter(Boolean); // ['api','items',route]
+    if (parts[0] !== 'api' || parts[1] !== 'items') return false;
+    const route = parts.length === 3 ? parts[2] : '';
+
+    if (route === 'find') {
+        if (req.method !== 'GET') { methodNotAllowed(res); return true; }
+        await handleItemFind(url, res);
+        return true;
+    }
+    if (route === 'action') {
+        if (req.method !== 'POST') { methodNotAllowed(res); return true; }
+        await handleItemAction(req, res);
         return true;
     }
 
@@ -2897,6 +3105,12 @@ const server = http.createServer(async (req, res) => {
         // Live world-item scan (profile-independent; round-trips a scanItems command to the mod)
         if (pathname === '/items' || pathname.startsWith('/items/')) {
             if (await handleItemsRoute(url, req, res)) return;
+        }
+
+        // Map-wide item finder (profile-independent; round-trips findItems / itemAction
+        // to the mod's item index — needs the companion mod, not a CF Tools binding)
+        if (pathname.startsWith('/api/items/')) {
+            if (await handleItemFinderRoute(url, req, res)) return;
         }
 
         // Recorded player history (profile-independent; sourced from the mod's snapshot

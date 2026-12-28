@@ -2,8 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "spacecat DayZ mod → receiver ingest contract",
-    "version": "1.5.0",
-    "description": "The contract a service must implement to receive live state **directly from the DayZ mod**, without the Node API in between.\n\nUNKNOWN-VALUE CONVENTIONS — read this before writing a consumer. A numeric field the game cannot supply arrives as `-1` (never a reading); a string arrives as `\"\"`; a whole object arrives as `null` or is omitted. A receiver must collapse **all three** to \"unknown\". Absence alone is NOT a reliable signal: Enforce's `JsonSerializer` writes every declared member of a class and cannot omit one per-instance, so a field that is meaningless for a given row still appears, carrying its sentinel. Treating `-1` as a value is how you end up rendering \"Level -1\" and a blank owner name.\n\nARRAY ABSENCE vs EMPTINESS is meaningful and distinct: a top-level array key that is **missing or null** means no source for it is registered at all (e.g. no territory mod installed, or AI collection switched off); a key **present and empty** means a source is active and reported zero rows. Consumers should surface those differently — otherwise a server running hundreds of AI silently looks identical to one with the feature disabled.\n\nIMPORTANT — direction of flow: the DayZ Enforce mod is an HTTP *client* (its `RestApi` is outbound-only). It cannot be connected to. Instead it PUSHES data to, and POLLS commands from, whatever URL is set as `baseUrl` in the server's `$profile:spacecat/spacecat_api.json`. Point that at your service and implement the paths below, and your service becomes the receiver.\n\nSo in this document the request bodies are what the **mod sends you**, and the responses are what **your service must return**. Bind your service where the mod can reach it (the mod POSTs to `baseUrl`; the default is `http://127.0.0.1:4317`, i.e. the DayZ server host's loopback — co-locate, or set `baseUrl` to a reachable host).\n\nCadence: snapshot every `snapshotInterval` s (default 5), command poll every `commandPollInterval` s (default 2), catalog once after the first successful snapshot (chunked; re-sent on error). All requests carry `Content-Type: application/json`.\n\nMinimal consumer (state only): implement `/ingest/snapshot` and `/ingest/catalog` returning 2xx, and `/ingest/commands` returning `{\"commands\":[]}`. You only need `/ingest/commands/ack` and non-empty command lists if you want to drive broadcast/kick/scanItems.\n\nCRITICAL: `/ingest/snapshot` MUST return 2xx — the mod only sends the catalog after a snapshot POST succeeds. A non-2xx anywhere is treated by the mod as an error (it retries the catalog; snapshots simply resend next tick).\n\nACTION LOG AND INVENTORY (1.2.0). Two further push routes carry what players DO rather than where they are. They are separate from `/ingest/snapshot` on purpose: an event burst or a full inventory tree sharing the one request that gates catalog delivery is how a firefight costs the server its item catalog.\n\nTIME IS AN AGE, NOT A TIMESTAMP. Events and inventory snapshots carry `age` — milliseconds between the thing happening and this POST — and no absolute time. The mod has no wall clock: `GetGame().GetTime()` counts from mission start and resets on every restart, and the in-game date is a time-of-day that wraps and can be accelerated. Subtract `age` from your own receive time, and clamp it — a receiver should not let an absurd age back-date a row.\n\nIDEMPOTENCY. Every event and snapshot carries `(session, n)`: `session` is unique per mission run, `n` is monotonic within it and shared across BOTH streams. The mod re-queues a batch it never saw acknowledged, so a receiver MUST treat `(session, n)` as a dedup key — otherwise a dropped reply invents history. `session` is what keeps the new run's `n=1` from being deduped against the previous run's.\n\nLOSS IS REPORTED, NOT HIDDEN. The mod's event buffer is bounded. When it overflows it discards the oldest and counts them, and the count arrives as `dropped` on the next batch.\n\nCOMBAT (1.5.0). Three further action kinds — `hit`, `kill` and `damaged` — carry who hit what, with what, from how far, and whether it died. They are NOT debounced, unlike every other kind: a thirty-round burst into one victim is thirty acts, and coalescing them would turn a firefight into a single row. Expect volume, and expect `dropped` to go non-zero on a busy server long before it does on a quiet one. Three consequences of how the engine reports damage that a consumer must handle: (1) a lethal blow arrives as `kill` INSTEAD of `hit`, never both; (2) a lethal PvP shot produces TWO rows from two actors — the shooter's `kill` and the victim's `death` — on purpose, so do not dedupe them against each other; (3) a kill by an explosive nobody was holding (a grenade thrown and left, a mine, a car blowing up) carries no attacker at all, because the engine does not thread the thrower through that path, and surfaces only as the victim's `damaged` with `by=explosion` alongside the usual `death`. PvP damage never produces a `damaged`."
+    "version": "1.6.0",
+    "description": "The contract a service must implement to receive live state **directly from the DayZ mod**, without the Node API in between.\n\nUNKNOWN-VALUE CONVENTIONS — read this before writing a consumer. A numeric field the game cannot supply arrives as `-1` (never a reading); a string arrives as `\"\"`; a whole object arrives as `null` or is omitted. A receiver must collapse **all three** to \"unknown\". Absence alone is NOT a reliable signal: Enforce's `JsonSerializer` writes every declared member of a class and cannot omit one per-instance, so a field that is meaningless for a given row still appears, carrying its sentinel. Treating `-1` as a value is how you end up rendering \"Level -1\" and a blank owner name.\n\nARRAY ABSENCE vs EMPTINESS is meaningful and distinct: a top-level array key that is **missing or null** means no source for it is registered at all (e.g. no territory mod installed, or AI collection switched off); a key **present and empty** means a source is active and reported zero rows. Consumers should surface those differently — otherwise a server running hundreds of AI silently looks identical to one with the feature disabled.\n\nIMPORTANT — direction of flow: the DayZ Enforce mod is an HTTP *client* (its `RestApi` is outbound-only). It cannot be connected to. Instead it PUSHES data to, and POLLS commands from, whatever URL is set as `baseUrl` in the server's `$profile:spacecat/spacecat_api.json`. Point that at your service and implement the paths below, and your service becomes the receiver.\n\nSo in this document the request bodies are what the **mod sends you**, and the responses are what **your service must return**. Bind your service where the mod can reach it (the mod POSTs to `baseUrl`; the default is `http://127.0.0.1:4317`, i.e. the DayZ server host's loopback — co-locate, or set `baseUrl` to a reachable host).\n\nCadence: snapshot every `snapshotInterval` s (default 5), command poll every `commandPollInterval` s (default 2), catalog once after the first successful snapshot (chunked; re-sent on error). All requests carry `Content-Type: application/json`.\n\nMinimal consumer (state only): implement `/ingest/snapshot` and `/ingest/catalog` returning 2xx, and `/ingest/commands` returning `{\"commands\":[]}`. You only need `/ingest/commands/ack` and non-empty command lists if you want to drive broadcast/kick/scanItems.\n\nCRITICAL: `/ingest/snapshot` MUST return 2xx — the mod only sends the catalog after a snapshot POST succeeds. A non-2xx anywhere is treated by the mod as an error (it retries the catalog; snapshots simply resend next tick).\n\nACTION LOG AND INVENTORY (1.2.0). Two further push routes carry what players DO rather than where they are. They are separate from `/ingest/snapshot` on purpose: an event burst or a full inventory tree sharing the one request that gates catalog delivery is how a firefight costs the server its item catalog.\n\nTIME IS AN AGE, NOT A TIMESTAMP. Events and inventory snapshots carry `age` — milliseconds between the thing happening and this POST — and no absolute time. The mod has no wall clock: `GetGame().GetTime()` counts from mission start and resets on every restart, and the in-game date is a time-of-day that wraps and can be accelerated. Subtract `age` from your own receive time, and clamp it — a receiver should not let an absurd age back-date a row.\n\nIDEMPOTENCY. Every event and snapshot carries `(session, n)`: `session` is unique per mission run, `n` is monotonic within it and shared across BOTH streams. The mod re-queues a batch it never saw acknowledged, so a receiver MUST treat `(session, n)` as a dedup key — otherwise a dropped reply invents history. `session` is what keeps the new run's `n=1` from being deduped against the previous run's.\n\nLOSS IS REPORTED, NOT HIDDEN. The mod's event buffer is bounded. When it overflows it discards the oldest and counts them, and the count arrives as `dropped` on the next batch.\n\nCOMBAT (1.5.0). Three further action kinds — `hit`, `kill` and `damaged` — carry who hit what, with what, from how far, and whether it died. They are NOT debounced, unlike every other kind: a thirty-round burst into one victim is thirty acts, and coalescing them would turn a firefight into a single row. Expect volume, and expect `dropped` to go non-zero on a busy server long before it does on a quiet one. Three consequences of how the engine reports damage that a consumer must handle: (1) a lethal blow arrives as `kill` INSTEAD of `hit`, never both; (2) a lethal PvP shot produces TWO rows from two actors — the shooter's `kill` and the victim's `death` — on purpose, so do not dedupe them against each other; (3) a kill by an explosive nobody was holding (a grenade thrown and left, a mine, a car blowing up) carries no attacker at all, because the engine does not thread the thrower through that path, and surfaces only as the victim's `damaged` with `by=explosion` alongside the usual `death`. PvP damage never produces a `damaged`.\n\nITEM FINDER (1.6.0). The mod keeps an index of every live item by classname, which turns a map-wide \"where is every X\" from a world sweep into a lookup. Two commands use it. `findItems` (one or two classnames) is answered inline with a `find` ack: one row per live item WHEREVER it is \u2014 on the ground, in a container or vehicle, or on a character \u2014 positioned at its hierarchy ROOT, and carrying `life`, the seconds of Central Economy lifetime that root has left. `itemAction` applies one of resetLifetime / repair / delete / expire / setHealthLevel to a chosen set and is acked with an `itemAction` object of per-item statuses; the job is spread across simulation frames and acked once, at the end, so allow it seconds rather than a poll interval. Four things a receiver must get right: (1) rows are capped per class (`itemFindMax`) and `totals` carries the uncapped count, so a short list can be reported as short; (2) an `iid` is the same run-local id the action log uses and means nothing outside the `session` it was minted in, so an `itemAction` MUST echo the `session` of the find it was built on \u2014 the mod answers a mismatch with `stale_session` rather than resolve last run's ids to this run's objects; (3) durations, again, not timestamps: `life`, `bornAge` and `uptime` are seconds relative to the moment the ack was written, so anchor them to your receive time; (4) these commands change the world on an operator's say-so, so stop offering one you are no longer waiting on \u2014 a delete delivered minutes after its operator was told it failed is worse than one never delivered. A build older than 1.6.0 acks either command with the bare `result: \"ignored\"`; with `itemIndex` switched off both answer `disabled`."
   },
   "servers": [
     { "url": "http://127.0.0.1:4317", "description": "Your service, at whatever host:port you set as the mod's baseUrl" }
@@ -77,7 +77,7 @@
       "get": {
         "tags": ["poll"],
         "summary": "Return pending commands for the mod to execute",
-        "description": "Polled every commandPollInterval seconds. Return the commands you want the server to run since the last poll; return an empty array if none. Each command you return should be executed once — the mod does not de-dupe, so only return a command until it has been picked up. Command types: broadcast (in-game notification to everyone), message (the same notification to ONE player, with your own title), kick (disconnect a player), scanItems (enumerate spawned items in a region), captureInventory (snapshot a player's inventory now \u2014 the tree itself arrives on /ingest/inventory at the next flush, not in the ack), restorePlayer (clear a player and rebuild the loadout you send). Results come back via /ingest/commands/ack.",
+        "description": "Polled every commandPollInterval seconds. Return the commands you want the server to run since the last poll; return an empty array if none. Each command you return should be executed once — the mod does not de-dupe, so only return a command until it has been picked up. Command types: broadcast (in-game notification to everyone), message (the same notification to ONE player, with your own title), kick (disconnect a player), scanItems (enumerate spawned items in a region), captureInventory (snapshot a player's inventory now \u2014 the tree itself arrives on /ingest/inventory at the next flush, not in the ack), restorePlayer (clear a player and rebuild the loadout you send), findItems (1.6.0: every live item of one or two classes, map-wide), itemAction (1.6.0: reset the lifetime of / repair / delete / expire / set the condition of a chosen set of found items). Results come back via /ingest/commands/ack. The mod runs whatever it is handed, whenever it is handed it \u2014 if a command is only worth running while someone is waiting for the answer (itemAction above all), expire it on your side and stop returning it.",
         "operationId": "ingestCommands",
         "responses": {
           "200": { "description": "The pending command list.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CommandList" } } } }
@@ -88,7 +88,7 @@
       "post": {
         "tags": ["poll"],
         "summary": "Receive a command result",
-        "description": "The mod calls this after executing a command. broadcast/message/kick/captureInventory send a string `result`; scanItems sends an `items` array (the region scan); restorePlayer sends a `restore` object of per-node counts. Match on `id` to the command you issued, and check the most specific key first \u2014 flattening a restore's counts to the word \"ok\" throws away the only evidence that a rollback was partial. Return 2xx.",
+        "description": "The mod calls this after executing a command. broadcast/message/kick/captureInventory send a string `result`; scanItems sends an `items` array (the region scan); restorePlayer sends a `restore` object of per-node counts; findItems sends a `find` object and itemAction an `itemAction` object (both 1.6.0). Match on `id` to the command you issued, and check the most specific key first \u2014 flattening a restore's counts to the word \"ok\" throws away the only evidence that a rollback was partial. A mod that does not know a command (findItems/itemAction before 1.6.0) answers it with the ResultAck `\"ignored\"`, so a receiver must expect that shape for ANY command type. A `find` ack is the largest body on this route by far \u2014 two classes at the default cap is several hundred kilobytes \u2014 so size your limit for it. Return 2xx; an ack is sent once and not retried.",
         "operationId": "ingestAck",
         "requestBody": {
           "required": true,
@@ -98,7 +98,9 @@
                 "oneOf": [
                   { "$ref": "#/components/schemas/ResultAck" },
                   { "$ref": "#/components/schemas/ScanAck" },
-                  { "$ref": "#/components/schemas/RestoreAck" }
+                  { "$ref": "#/components/schemas/RestoreAck" },
+                  { "$ref": "#/components/schemas/FindAck" },
+                  { "$ref": "#/components/schemas/ItemActionAck" }
                 ]
               }
             }
@@ -335,7 +337,13 @@
           "radius": { "type": "number", "description": "scanItems: sphere radius (m); mod caps at 200." },
           "snapshotId": { "type": "integer", "description": "restorePlayer: your snapshot id, echoed in the mod's log line." },
           "stats": { "allOf": [{ "$ref": "#/components/schemas/StatBlock" }], "description": "restorePlayer: vitals to apply, or null/absent to leave them alone. Send nothing unless the operator asked \u2014 the commonest snapshot to roll back to is a DEATH, whose recorded health is 0, and applying that kills the character just restored. The mod also refuses any non-positive value." },
-          "tree": { "type": "array", "items": { "$ref": "#/components/schemas/InvNode" }, "description": "restorePlayer: the loadout to rebuild. The mod clears the player first." }
+          "tree": { "type": "array", "items": { "$ref": "#/components/schemas/InvNode" }, "description": "restorePlayer: the loadout to rebuild. The mod clears the player first." },
+          "classes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 2, "description": "findItems: the classnames to look up (matched case-insensitively against GetType(); exact class, no inheritance). itemAction: the classes the `iids` belong to \u2014 they say which index buckets to resolve the ids in, so an iid that does not resolve within them reports `missing`." },
+          "iids": { "type": "array", "items": { "type": "integer" }, "description": "itemAction: the items to act on, by the `iid` a `find` returned. A flat array parallel to nothing \u2014 Enforce's JsonSerializer drops nested objects on read, so targets cannot be sent as `[{cls, iid}]`. The mod caps a job at `itemActionMax` (default 500)." },
+          "session": { "type": "string", "description": "itemAction: the `session` of the find the `iids` came from. REQUIRED in practice: iids restart at 1 every mission run, so without it a selection made before a restart would resolve to whatever object holds that number now. A mismatch is refused whole with `stale_session`." },
+          "action": { "type": "string", "enum": ["resetLifetime", "repair", "delete", "expire", "setHealthLevel"], "description": "itemAction. resetLifetime: restore the item's CE lifetime to its configured maximum (IncreaseLifetimeUp). repair: full health (SetFullHealth). setHealthLevel: force the damage level in `level`. delete: remove the item (DeleteSafe, which also handles an item on a live player). expire: set the remaining lifetime to `seconds`, so the CE cleans the item up itself \u2014 applied ONLY to an item that is its own hierarchy root (on the ground); an item inside anything else reports `skipped`, because the lifetime that governs it is its root's, and expiring that would take the whole container with it." },
+          "level": { "type": "integer", "minimum": 0, "maximum": 4, "description": "itemAction setHealthLevel: 0 pristine .. 4 ruined. Always sent (0 for the other actions, which ignore it) \u2014 an absent member reads as the type's default on the Enforce side, and that default is also a valid level." },
+          "seconds": { "type": "number", "description": "itemAction expire: remaining lifetime to set, in seconds. Always sent (0 for the other actions, which ignore it)." }
         }
       },
       "Command": {
@@ -343,7 +351,7 @@
         "required": ["id", "type"],
         "properties": {
           "id": { "type": "integer", "description": "Your correlation id; echoed back in the ack." },
-          "type": { "type": "string", "enum": ["broadcast", "message", "kick", "scanItems", "captureInventory", "restorePlayer"] },
+          "type": { "type": "string", "enum": ["broadcast", "message", "kick", "scanItems", "captureInventory", "restorePlayer", "findItems", "itemAction"] },
           "args": { "$ref": "#/components/schemas/CommandArgs" }
         }
       },
@@ -356,11 +364,11 @@
       },
       "ResultAck": {
         "type": "object",
-        "description": "Ack for broadcast/kick/message (and captureInventory). `message` and `kick` answer \"player_not_found\" when that plain id is not a loaded character — a real answer, not an error: the command was queued against a snapshot up to a poll interval stale.",
+        "description": "Ack for broadcast/kick/message (and captureInventory). `message` and `kick` answer \"player_not_found\" when that plain id is not a loaded character — a real answer, not an error: the command was queued against a snapshot up to a poll interval stale. Also the answer to ANY command type this build of the mod does not implement, as `\"ignored\"` \u2014 which is how a receiver tells a pre-1.6.0 mod from one whose item index is merely off.",
         "required": ["id"],
         "properties": {
           "id": { "type": "integer" },
-          "result": { "type": "string", "description": "e.g. \"ok\", \"player_not_found\"." }
+          "result": { "type": "string", "description": "e.g. \"ok\", \"player_not_found\", \"ignored\" (command type not known to this build)." }
         }
       },
       "ItemInfo": {
@@ -372,7 +380,7 @@
           "pos": { "$ref": "#/components/schemas/Position" },
           "healthLevel": { "type": "integer", "enum": [0, 1, 2, 3, 4] },
           "damageState": { "type": "string", "enum": ["pristine", "worn", "damaged", "badly_damaged", "ruined", "unknown"] },
-          "lifetimeMax": { "type": "number", "description": "Configured CE lifetime (s); live remaining TTL is not exposed by the engine." }
+          "lifetimeMax": { "type": "number", "description": "Configured CE lifetime (s) \u2014 the class's types.xml <lifetime>, NOT the time this item has left. The scan simply does not report the live remaining lifetime; the engine does expose it (EntityAI.GetLifetime()), and the 1.6.0 `find` rows carry it as `life` (see FoundItem). An earlier revision of this note said the engine did not expose it; that was wrong." }
         }
       },
       "ActionEvent": {
@@ -476,6 +484,74 @@
         "properties": {
           "id": { "type": "integer" },
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/ItemInfo" } }
+        }
+      },
+      "FoundItem": {
+        "type": "object",
+        "description": "One live item from a findItems lookup (1.6.0). Flat, and every member is always present \u2014 the usual -1/\"\" sentinels apply and a receiver must collapse them. An item is reported wherever it is, so most of this row describes its HIERARCHY ROOT: the outermost thing it is inside (itself, when it lies on the ground). Position and lifetime are the root's because those are the root's to have \u2014 an item in a barrel is where the barrel is and despawns when the barrel does.",
+        "required": ["iid", "cls", "pos"],
+        "properties": {
+          "iid": { "type": "integer", "description": "Run-local item id; the handle an itemAction addresses it by. Shared with ActionEvent.iid, so a found item can be matched to its pickup/drop history. Means nothing outside this `session`. A row without a positive iid cannot be acted on and should be dropped." },
+          "cls": { "type": "string", "description": "Config classname, as GetType() spells it." },
+          "pos": { "allOf": [{ "$ref": "#/components/schemas/Position" }], "description": "World position of the hierarchy ROOT. Every item in one container therefore shares one position; expect to group markers." },
+          "where": { "type": "string", "enum": ["ground", "cargo", "attachment", "hands"], "description": "How the item sits in its immediate parent. `ground` exactly when it is its own root." },
+          "rootKind": { "type": "string", "enum": ["self", "container", "vehicle", "player"], "description": "What the root is. `player` covers every character, including Expansion AI and dead bodies \u2014 see holderId." },
+          "rootCls": { "type": "string", "description": "Classname of the root; \"\" when rootKind is `self`." },
+          "holderId": { "type": "string", "description": "Plain id (steam64) of the player carrying it; \"\" unless rootKind is `player`, and ALSO \"\" for a character with no identity (an AI, or a body whose player has gone). An empty holder on a `player` root is a real answer, not a malformed row." },
+          "holderName": { "type": "string", "description": "That player's name; \"\" under the same conditions as holderId." },
+          "health01": { "type": "number", "description": "0..1; -1 when undeclared." },
+          "healthLevel": { "type": "integer", "description": "0..4 (pristine..ruined); -1 when undeclared." },
+          "quantity": { "type": "number", "description": "Ammo count for a magazine, quantity otherwise; -1 when the item has no quantity concept." },
+          "quantityMax": { "type": "number", "description": "-1 when undeclared." },
+          "life": { "type": "number", "description": "Seconds of Central Economy lifetime the ROOT has left (EntityAI.GetLifetime()), as of this ack. -1 when it does not apply \u2014 chiefly an item carried by a character, which the CE does not count down at all. This is the live remaining lifetime that ItemInfo.lifetimeMax is not." },
+          "lifeMax": { "type": "number", "description": "The root's configured lifetime in seconds (GetLifetimeMax()); -1 when unknown. `lifeMax - life` is how long ago the lifetime was last refreshed to full \u2014 the only age signal that survives a restart." },
+          "bornAge": { "type": "integer", "description": "Seconds since this ENTITY was instantiated in the current run, for every origin. That is when the item was created only for origin 0 and 1; for 2 it is roughly the server start and for 3 the moment its character logged in. The engine records no \"first spawned at\" that survives persistence. -1 when unknown." },
+          "origin": { "type": "integer", "enum": [0, 1, 2, 3], "description": "How the entity came to exist this run. 0: created by script (an admin tool, a trader, crafting) \u2014 also the value when neither hook below fired. 1: spawned by the Central Economy this run (EEOnCECreate). 2: loaded from WORLD persistence at server startup. 3: loaded from persistence LATER in the run \u2014 in practice a character's inventory arriving at login. A receiver should treat any other value as 0." },
+          "fresh": { "type": "integer", "enum": [0, 1], "description": "1 when the CE created the item this run and no player has held it yet \u2014 the item-identity flag behind ActionEvent.fresh. Arrives as 1/0 (Enforce bool); there is no -1 here." }
+        }
+      },
+      "FindResult": {
+        "type": "object",
+        "description": "What a findItems command found.",
+        "properties": {
+          "result": { "type": "string", "enum": ["ok", "disabled"], "description": "`disabled` when the item index is switched off (`itemIndex=false`); the rest of the object is then empty." },
+          "session": { "type": "string", "description": "The mission run these iids belong to \u2014 the same value EventBatch.session carries. Hand it back unchanged on any itemAction built from this result." },
+          "uptime": { "type": "integer", "description": "Seconds since mod init, as of this ack. Subtract from your receive time for the server's start \u2014 the lower bound on the age of any origin-2 item." },
+          "classes": { "type": "array", "items": { "type": "string" }, "description": "The classes searched, echoed. Do not rely on the spelling or order matching your request; `totals` is parallel to THIS array." },
+          "totals": { "type": "array", "items": { "type": "integer" }, "description": "Parallel to `classes`: live items of that class on the server, counted BEFORE the per-class row cap (`itemFindMax`, default 1000). A total above the number of rows returned for the class means the list is short." },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/FoundItem" } }
+        }
+      },
+      "FindAck": {
+        "type": "object",
+        "description": "Ack for findItems (1.6.0).",
+        "required": ["id", "find"],
+        "properties": {
+          "id": { "type": "integer" },
+          "find": { "$ref": "#/components/schemas/FindResult" }
+        }
+      },
+      "ItemActionResult": {
+        "type": "object",
+        "description": "What an itemAction command actually did. Per-item statuses rather than a bare \"ok\", for the reason RestoreResult has counts: a bulk action routinely succeeds partially (an item picked up or despawned between the search and the click), and that must be reportable.",
+        "properties": {
+          "result": { "type": "string", "enum": ["ok", "stale_session", "disabled", "bad_action", "error"], "description": "The job as a whole. `ok`: it ran; read the statuses. `stale_session`: `session` is not the current run \u2014 nothing was touched. `disabled`: the item index is off. `bad_action`: this build does not implement `action`. `error`: the job could not be completed; statuses cover whatever was reached." },
+          "action": { "type": "string", "description": "The action, echoed." },
+          "done": { "type": "integer", "description": "Items changed." },
+          "missing": { "type": "integer", "description": "Items that no longer exist (or are already marked for deletion), or whose iid resolved to nothing in the listed classes. The expected outcome of acting on a stale search; not a failure." },
+          "skipped": { "type": "integer", "description": "Items the action deliberately does not apply to \u2014 an `expire` on an item that is not its own root." },
+          "failed": { "type": "integer", "description": "Items the engine refused." },
+          "iids": { "type": "array", "items": { "type": "integer" }, "description": "The items processed, parallel to `status`." },
+          "status": { "type": "array", "items": { "type": "string", "enum": ["ok", "missing", "skipped", "failed"] }, "description": "Parallel to `iids`. A receiver should treat an item it asked about and finds no status for as NOT confirmed, rather than trusting the counters over the rows." }
+        }
+      },
+      "ItemActionAck": {
+        "type": "object",
+        "description": "Ack for itemAction (1.6.0). Sent once, when the whole job has run.",
+        "required": ["id", "itemAction"],
+        "properties": {
+          "id": { "type": "integer" },
+          "itemAction": { "$ref": "#/components/schemas/ItemActionResult" }
         }
       }
     }

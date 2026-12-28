@@ -71,7 +71,7 @@ All file access for a profile is derived from `serverPath` + `missionName`, wher
 - **`X-Profile-ID`** — selects the active profile. **Required for every `/api/*` route** except `/api/health` and the profile-independent routes listed below. A missing/unknown id returns `400 {"error":"Missing or invalid X-Profile-ID header"}`.
 - **`X-Editor-ID`** — audit attribution, recorded in `changes.txt` and snapshot metadata (defaults to `unknown`).
 
-Profile-independent routes (no `X-Profile-ID` needed): `/api/profiles*`, `/api/loadouts*`, `/api/scan-missions`, `/api/health`, and the companion-mod routes (`/api/catalog*`, `/ingest*`, `/items*`).
+Profile-independent routes (no `X-Profile-ID` needed): `/api/profiles*`, `/api/loadouts*`, `/api/scan-missions`, `/api/health`, and the companion-mod routes (`/api/catalog*`, `/ingest*`, `/items*`, `/api/items/*`).
 
 ### CORS
 
@@ -206,11 +206,49 @@ These profile-independent routes back an in-game companion mod that pushes live 
 | `/ingest/commands/ack` | POST | Mod acks a command result |
 | `/items` | GET | Live world-item scan around `?x&z&radius` (default 30, cap 200) |
 | `/items/near/:playerId` | GET | Same scan centred on a player's last-known position |
+| `/api/items/find` | GET | Map-wide item finder: every live item of `?cls=A&cls=B` (1–2 classes), wherever it is |
+| `/api/items/action` | POST | Bulk action on found items: `{action, session, targets:[{cls,iid}], level?, seconds?}` |
 
 `/items*` block until the mod responds (default 10s, `ITEM_SCAN_TIMEOUT_MS`) → `504` on timeout, `503` if the mod is disconnected.
 
-The full wire contract lives in the mod's own `openapi-ingest.json` (currently 1.4.0; a
-copy sits at the repo root). 1.4.0 adds item identity to action events — `iid` (per-run
+#### Item finder (mod 1.6.0+)
+
+`/api/items/find` reads the mod's item index (`findItems`) rather than sweeping the
+world, so it is map-wide, filtered by class, and returns a per-item id, the remaining
+CE lifetime and how the entity came to exist. `/api/items/action` applies
+`resetLifetime | repair | delete | expire | setHealthLevel` to a selected set
+(`itemAction`). The pure half — query parsing, wire normalisation, request validation,
+ack summary — is `server/item-finder.js`; response shapes are in `openapi.json`.
+
+- **Item ids are run-local.** `iid` restarts at 1 every mission, so a find returns a
+  `session` and an action must send it back; the mod refuses a mismatch
+  (`409 stale_session`) rather than resolve last run's ids to this run's objects.
+- **Finder commands expire.** Both are queued with a 15 s ttl (`ITEM_COMMAND_TTL_MS`).
+  A command the mod has not collected by then is completed as `expired` and never
+  delivered — without that, a delete whose HTTP waiter had given up would fire
+  whenever the mod next polled. `enqueueCommand(type, args, { ttlMs })` is opt-in;
+  the older commands (`kick`, `message`, `restorePlayer`, …) pass none and still wait
+  for the mod indefinitely.
+- **Three ways of not getting an answer, kept apart** on the action route:
+  `409 expired` (never reached the mod — nothing changed), `504 timeout` (the mod has
+  it and has not answered — may or may not have been applied) and `502 bad_response`.
+  Waits are 10 s for a find (`ITEM_FIND_TIMEOUT_MS`) and 20 s for an action
+  (`ITEM_ACTION_TIMEOUT_MS`), which the mod applies across simulation frames.
+- **Counts are derived from the per-item statuses**, not the mod's counters, so
+  `done + missing + skipped + failed === requested` always holds. An item the ack
+  does not account for is reported `failed` (and counted in `unreported`), never done.
+- **One audit row per applied action**: `kind: 'admin_item'` in the action log, with
+  `detail` as `action=…;done=…;missing=…;skipped=…;failed=…;classes=…` (plus
+  `;level=N` for `setHealthLevel` and `;seconds=N` for `expire`). Written only when
+  at least one item changed; a failure to write it is logged and does not fail the
+  response.
+
+Other answers: `409 unsupported` (mod older than 1.6.0 acks `"ignored"`),
+`409 disabled` (the mod's `itemIndex` is off), `503 mod_offline`.
+
+The full wire contract lives in the mod's own `openapi-ingest.json` (currently 1.6.0; a
+copy sits at the repo root). 1.6.0 adds the item finder's `findItems` / `itemAction`
+commands, and 1.5.0 the combat kinds. 1.4.0 added item identity to action events — `iid` (per-run
 item number), `fresh` (CE-spawned this run and never held) and `held` (ms in the
 player's hierarchy before a drop) — and a private `message` command alongside
 `broadcast` / `kick`. `batch.dropped` is now stored on the first row of the batch.
@@ -224,10 +262,12 @@ Two conventions from it are worth restating here because they shape the storage:
   acknowledged, so both writes are `INSERT OR IGNORE` against it. Without that, a
   dropped reply would invent a second pickup that never happened.
 
-`/ingest/events` and `/ingest/inventory` are the only routes with a request-body
-cap (1 MB and 2 MB). A `413` on either is safe in a way it would not be on
-`/ingest/snapshot`: only snapshot success un-latches catalog delivery, and the
-dedup key makes the mod's retry free.
+`/ingest/events`, `/ingest/inventory` and `/ingest/commands/ack` are the only routes
+with a request-body cap (1 MB, 2 MB and 4 MB — a map-wide find is the first ack
+sized by the server's whole item population). A `413` on the first two is safe in a
+way it would not be on `/ingest/snapshot`: only snapshot success un-latches catalog
+delivery, and the dedup key makes the mod's retry free. A refused ack is not
+retried; its command's waiter times out and says so.
 
 ### Recorded history (profile-independent)
 
