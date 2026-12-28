@@ -113,6 +113,7 @@ Snapshots are stored in `<missionPath>/.lootmaster/snapshots/` and capture `cfge
 | `/api/mission/randompresets` | GET, PUT | `cfgrandompresets.xml` |
 | `/api/mission/globals` | GET | `db/globals.xml` |
 | `/api/deerisle/diving-loot` | GET, POST, PUT | Deerisle `DivingLootConfig.json` |
+| `/api/deerisle/carrier-loot` | GET, PUT | `profiles/spacecat/carrier_loot/carrier_loot.json`, the config of the `spacecat_deerisle_carrier_loot` mod. `GET` answers `404` when the file is absent and `422` (`corrupt: true`) when it exists but does not parse; `PUT` shape-checks the body (`server/carrier-loot.js`) before writing |
 
 **Vanilla protection:** `PUT /api/types/vanilla/types` is rejected (`400`). Edits to vanilla items are saved to the `vanilla_overrides` group (`db/vanilla_overrides/types.xml`); the base `db/types.xml` is read-only.
 

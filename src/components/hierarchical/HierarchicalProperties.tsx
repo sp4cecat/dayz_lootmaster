@@ -23,6 +23,11 @@ export interface HierarchicalPropertiesConfig {
   showDamage?: boolean;
   showAttributes?: boolean;
   title?: string;
+  /**
+   * Hide the Item / Group / Template switch and edit the node as a plain item. For consumers
+   * whose file format can express neither a select-one group nor a live template link.
+   */
+  itemsOnly?: boolean;
 }
 
 interface HierarchicalPropertiesProps {
@@ -219,6 +224,7 @@ export const HierarchicalProperties: React.FC<HierarchicalPropertiesProps> = ({
       <div className="flex-1 overflow-auto p-6 space-y-8">
         {/* Basic Config */}
         <section className="space-y-4">
+          {!config.itemsOnly && (
           <div className="space-y-2">
             <label className="text-xs font-bold text-gray-400 uppercase tracking-wider">Node Type</label>
             <div className="flex gap-2">
@@ -263,6 +269,7 @@ export const HierarchicalProperties: React.FC<HierarchicalPropertiesProps> = ({
               </button>
             </div>
           </div>
+          )}
 
           <div className="space-y-2">
             <label className="text-xs font-bold text-gray-400 uppercase tracking-wider">

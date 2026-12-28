@@ -57,6 +57,8 @@ interface HierarchicalTreeProps {
   isReadOnly?: boolean;
   /** Show the Duplicate button on root-level item rows (consumers with multiple roots). */
   allowRootDuplicate?: boolean;
+  /** Plain item nodes only: hides the Group and Template affordances throughout the tree. */
+  itemsOnly?: boolean;
 }
 
 export const HierarchicalTree: React.FC<HierarchicalTreeProps> = ({
@@ -72,7 +74,8 @@ export const HierarchicalTree: React.FC<HierarchicalTreeProps> = ({
   expansionAirdrops,
   spawnableTypesByGroup,
   isReadOnly = false,
-  allowRootDuplicate = false
+  allowRootDuplicate = false,
+  itemsOnly = false
 }) => {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [isCopyDrag, setIsCopyDrag] = useState(false);
@@ -310,6 +313,7 @@ export const HierarchicalTree: React.FC<HierarchicalTreeProps> = ({
               expansionAirdrops={expansionAirdrops}
               spawnableTypesByGroup={spawnableTypesByGroup}
               isReadOnly={isReadOnly}
+              itemsOnly={itemsOnly}
               nodeIndex={nodeIndex}
             />
           ))}
@@ -337,6 +341,7 @@ export const HierarchicalTree: React.FC<HierarchicalTreeProps> = ({
               onAddTemplate={() => {}}
               selectedNodeId={null}
               isReadOnly={true}
+              itemsOnly={itemsOnly}
               childLists={childLists}
               allLoadouts={allLoadouts}
               randomPresets={randomPresets}

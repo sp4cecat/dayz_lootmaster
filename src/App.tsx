@@ -22,6 +22,7 @@ import LintFilesModal from './components/LintFilesModal';
 import MarketCategoryEditorModal from './components/MarketCategoryEditorModal';
 import { ExpansionAirdropEditor } from './components/ExpansionAirdropEditor';
 import { ExpansionBasesEditor } from './components/ExpansionBasesEditor';
+import { CarrierLootEditor } from './components/deerisle/CarrierLootEditor';
 import ProfileManager from './components/ProfileManager';
 import { SnapshotModal } from './components/SnapshotModal';
 import { LoadoutDesigner } from './components/LoadoutDesigner';
@@ -591,6 +592,12 @@ export default function App() {
                                 selectedProfileId={selectedProfileId!}
                                 typeOptions={allTypeNames}
                                 missionName={selectedProfile?.missionName}
+                            />
+                        )}
+                        {view === 'addons:deerisle:carrier-loot' && (
+                            <CarrierLootEditor
+                                selectedProfileId={selectedProfileId!}
+                                typeOptions={allTypeNames}
                             />
                         )}
                     </main>

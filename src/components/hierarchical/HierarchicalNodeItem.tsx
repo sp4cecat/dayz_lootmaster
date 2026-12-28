@@ -50,6 +50,12 @@ interface HierarchicalNodeItemProps {
   expansionAirdrops?: any;
   spawnableTypesByGroup?: any;
   isReadOnly?: boolean;
+  /**
+   * Offer plain item nodes only: no Group, no Template, and Duplicate makes an independent
+   * copy rather than a linked clone. For consumers whose file format has none of those
+   * (the Deer Isle carrier loot config). Passed down to every descendant.
+   */
+  itemsOnly?: boolean;
   /** id -> node lookup for resolving linked clones (nodes with `linkedTo`) to their source. */
   nodeIndex?: Map<string, LoadoutNode>;
 }
@@ -89,6 +95,7 @@ export const HierarchicalNodeItem: React.FC<HierarchicalNodeItemProps> = ({
   expansionAirdrops,
   spawnableTypesByGroup,
   isReadOnly = false,
+  itemsOnly = false,
   nodeIndex
 }) => {
   // A linked clone mirrors its source sibling live and is immutable until "Unlink" is used.
@@ -247,7 +254,7 @@ export const HierarchicalNodeItem: React.FC<HierarchicalNodeItemProps> = ({
     const arr = node[list] || [];
     const source = arr[index];
     const newList = [...arr];
-    if (list !== 'variants' && source.type === 'item') {
+    if (list !== 'variants' && source.type === 'item' && !itemsOnly) {
       newList.splice(index + 1, 0, cloneNodeAsLink(source));
       onUpdate({ ...node, [list]: newList });
       return;
@@ -396,7 +403,7 @@ export const HierarchicalNodeItem: React.FC<HierarchicalNodeItemProps> = ({
                   aria-label={isGroup ? 'Duplicate group' : 'Duplicate item'}
                   // A group duplicates as an independent copy (its members come along); an
                   // item duplicates as a live linked clone. See duplicateChild.
-                  title={isGroup ? 'Duplicate this group and its members' : 'Duplicate as a linked clone'}
+                  title={isGroup ? 'Duplicate this group and its members' : itemsOnly ? 'Duplicate' : 'Duplicate as a linked clone'}
                   onClick={(e) => { e.stopPropagation(); onDuplicate(); }}
                 >
                   <Copy size={14} />
@@ -447,7 +454,7 @@ export const HierarchicalNodeItem: React.FC<HierarchicalNodeItemProps> = ({
                   )}
                   {!editLocked && offered && listConfig.key !== 'variants' && (
                     <div className="flex gap-2">
-                      {!isGroup && (
+                      {!isGroup && !itemsOnly && (
                         listConfig.key === 'attachments' && slotOptions.length > 0 ? (
                           // Link the new group to one of the parent's exposed slots, or create
                           // an unassigned (generic) group.
@@ -484,12 +491,14 @@ export const HierarchicalNodeItem: React.FC<HierarchicalNodeItemProps> = ({
                           </button>
                         )
                       )}
-                      <button
-                        onClick={() => onAddTemplate(listConfig.key as 'attachments' | 'cargo')}
-                        className="text-xs text-amber-600 hover:underline flex items-center"
-                      >
-                        <Layers size={12} className="mr-1" /> Template
-                      </button>
+                      {!itemsOnly && (
+                        <button
+                          onClick={() => onAddTemplate(listConfig.key as 'attachments' | 'cargo')}
+                          className="text-xs text-amber-600 hover:underline flex items-center"
+                        >
+                          <Layers size={12} className="mr-1" /> Template
+                        </button>
+                      )}
                       <button 
                         onClick={() => handleAddChild(listConfig.key)}
                         className="text-xs text-primary-600 hover:underline flex items-center"
@@ -520,6 +529,7 @@ export const HierarchicalNodeItem: React.FC<HierarchicalNodeItemProps> = ({
                           expansionAirdrops={expansionAirdrops}
                           spawnableTypesByGroup={spawnableTypesByGroup}
                           isReadOnly={editLocked || displayNode.type === 'template'}
+                          itemsOnly={itemsOnly}
                           nodeIndex={nodeIndex}
                         />
                       ))}

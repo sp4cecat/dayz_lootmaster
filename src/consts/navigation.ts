@@ -34,6 +34,14 @@ export const NAV_ITEMS: NavItem[] = [
           { id: 'airdrops', label: 'Air Drops' },
           { id: 'bases-territories', label: 'Bases & Territories' }
         ]
+      },
+      {
+        id: 'deerisle',
+        label: 'Deer Isle',
+        addonRequirement: 'deerisle',
+        subItems: [
+          { id: 'carrier-loot', label: 'Carrier Loot' }
+        ]
       }
     ] 
   },

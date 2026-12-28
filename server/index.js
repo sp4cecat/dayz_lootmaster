@@ -37,6 +37,7 @@ import {createRunner as createLootCycleRunner} from './loot-cycle-runner.js';
 import * as lootWebhook from './loot-cycle-webhook.js';
 import {beGuidFor} from './be-guid.js';
 import * as itemFinder from './item-finder.js';
+import {checkCarrierLootPayload} from './carrier-loot.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -284,6 +285,9 @@ function getPaths(profile) {
         airdropLocationsPath: join(missionPath, '.lootmaster', 'airdrop-locations.json'),
         airdropLootListsPath: join(missionPath, '.lootmaster', 'airdrop-loot-lists.json'),
         loadoutsPath: join(missionPath, '.lootmaster', 'loadouts.json'),
+        // spacecat_deerisle_carrier_loot's config. Under profiles/spacecat, not profiles/Deerisle:
+        // it belongs to our mod, DeerIsle's own SecurityDoorConfig.json is left alone.
+        carrierLootPath: join(profilesPath, 'spacecat', 'carrier_loot', 'carrier_loot.json'),
         dbDirPath: join(missionPath, 'db'),
         logsDirPath: join(serverPath, 'log_storage'),
         expansionLogsDirPath: join(profilesPath, 'ExpansionMod', 'Logs'),
@@ -4358,6 +4362,63 @@ const server = http.createServer(async (req, res) => {
                     send(res, 200, JSON.stringify({ ok: true }), { 'Content-Type': 'application/json' });
                 } catch (e) {
                     badRequest(res, `Invalid JSON or write error: ${e.message}`);
+                }
+                return;
+            }
+            methodNotAllowed(res);
+            return;
+        }
+
+        // spacecat_deerisle_carrier_loot: the carrier security room's loot. The mod reads the
+        // file at server start only, so nothing here can take effect before a restart.
+        if (pathname === '/api/deerisle/carrier-loot') {
+            if (!paths?.carrierLootPath) {
+                badRequest(res, 'Profile path not available');
+                return;
+            }
+            const target = paths.carrierLootPath;
+            if (req.method === 'GET') {
+                let content;
+                try {
+                    content = await readFile(target, 'utf8');
+                } catch {
+                    // Never booted with the mod, or not installed. The client seeds the
+                    // mod's own inert default and the first save creates the file.
+                    send(res, 404, JSON.stringify({error: 'carrier_loot.json not found'}), {'Content-Type': 'application/json'});
+                    return;
+                }
+                try {
+                    JSON.parse(content);
+                } catch (e) {
+                    // Present but unreadable is NOT the same as absent: answering 404 here
+                    // would have the editor offer a default and overwrite a file the admin
+                    // may only need to fix a comma in.
+                    send(res, 422, JSON.stringify({error: `carrier_loot.json does not parse: ${e.message}`, corrupt: true}), {'Content-Type': 'application/json'});
+                    return;
+                }
+                send(res, 200, content, {'Content-Type': 'application/json; charset=utf-8'});
+                return;
+            }
+            if (req.method === 'PUT') {
+                const body = await readBody(req);
+                let parsed;
+                try {
+                    parsed = JSON.parse(body || '');
+                } catch (e) {
+                    badRequest(res, `Invalid JSON: ${e.message}`);
+                    return;
+                }
+                const problem = checkCarrierLootPayload(parsed);
+                if (problem) {
+                    badRequest(res, `Invalid carrier loot config: ${problem}`);
+                    return;
+                }
+                try {
+                    const backup = await createBackupIfExists(target);
+                    await writeFileAtomic(target, JSON.stringify(parsed, null, 4) + '\n');
+                    send(res, 200, JSON.stringify({ok: true, path: target, backup}), {'Content-Type': 'application/json'});
+                } catch (e) {
+                    send(res, 500, JSON.stringify({error: `Could not write carrier_loot.json: ${e.message}`}), {'Content-Type': 'application/json'});
                 }
                 return;
             }
