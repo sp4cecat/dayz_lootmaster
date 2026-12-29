@@ -432,6 +432,15 @@ export function FlagDetail({ flag, onChanged, onHoverCycle }: {
         </div>
       )}
 
+      {/* Too few cycles to be a pattern. Separate from the excuses: nothing
+          explains these cycles away, there are simply not many of them. */}
+      {evidence && typeof evidence.confidence === 'number' && evidence.confidence < 1 && evidence.counts.cycles > 0 && (
+        <p className="text-[11px] text-gray-600 dark:text-gray-400">
+          Only {evidence.counts.cycles} cycle{evidence.counts.cycles === 1 ? '' : 's'} in the last hour,
+          so the score counts at ×{evidence.confidence.toFixed(2)}.
+        </p>
+      )}
+
       <div>
         <div className="font-semibold text-gray-700 dark:text-gray-300 mb-1">Why this score</div>
         <FactorList
@@ -444,6 +453,8 @@ export function FlagDetail({ flag, onChanged, onHoverCycle }: {
             {evidence.counts.cycles} cycles · {evidence.counts.pickups} pickups
             {' · '}{evidence.counts.orphanDrops} unmatched drops
             {evidence.counts.homeDrops > 0 && ` · ${evidence.counts.homeDrops} at home`}
+            {(evidence.counts.rehandled ?? 0) > 0 && ` · ${evidence.counts.rehandled} own gear`}
+            {(evidence.counts.fromContainer ?? 0) > 0 && ` · ${evidence.counts.fromContainer} out of containers`}
             {' · '}peak {live.peak}
           </div>
         )}

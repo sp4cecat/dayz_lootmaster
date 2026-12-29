@@ -264,4 +264,43 @@ describe('runner housekeeping', () => {
         expect(s.cursor).toBe(24);
         expect(s.lastError).toBeNull();
     });
+
+    it('says nothing to a player swapping a pistol and stripping the old one', async () => {
+        // Through the real store, in the mod's own wire shape: the worn pistol goes
+        // on the floor, its attachments come off it (pickups whose detail names the
+        // pistol, ingest 1.8.0) and are tossed, the old one is handled once more.
+        policyStore.setPolicy({ cooldownMs: 0 });
+        const actions = recordingActions();
+        const runner = makeRunner({ now: () => clock, actions, posted: [] });
+        const at = (s) => T0 + s * 1000;
+        const ev = (n, s, kind, cls, iid, extra = {}) => ({
+            n, ts: at(s), pid: PID, kind, cls, pos: [1000, 10, 1000], iid, fresh: 0, held: -1, ...extra,
+        });
+        record([
+            ev(1, 0, 'drop', 'Glock19', 1),
+            ev(2, 4, 'pickup', 'Mag_Glock_15Rnd', 2, { detail: 'Glock19' }),
+            ev(3, 6, 'drop', 'Mag_Glock_15Rnd', 2, { held: 2000 }),
+            ev(4, 8, 'pickup', 'PistolSuppressor', 3, { detail: 'Glock19' }),
+            ev(5, 10, 'drop', 'PistolSuppressor', 3, { held: 2000 }),
+            ev(6, 12, 'pickup', 'TLRLight', 4, { detail: 'Glock19' }),
+            ev(7, 14, 'drop', 'TLRLight', 4, { held: 2000 }),
+            ev(8, 16, 'pickup', 'FNP45_MRDSOptic', 5, { detail: 'Glock19' }),
+            ev(9, 18, 'drop', 'FNP45_MRDSOptic', 5, { held: 2000 }),
+            ev(10, 20, 'pickup', 'Glock19', 6, { fresh: 1 }),
+            ev(11, 24, 'pickup', 'Glock19', 1),
+            ev(12, 27, 'drop', 'Glock19', 1, { held: 3000 }),
+        ], clock);
+
+        for (let i = 0; i < 4; i++) {
+            await runner.tick();
+            clock += 30_000;
+        }
+        expect(actions.calls).toHaveLength(0);
+        expect(history.listEnforcement({ pid: PID })).toHaveLength(0);
+        const out = runner.preview({ pid: PID, from: T0 - 1000, to: clock });
+        expect(out.evidence.counts.cycles).toBe(0);
+        expect(out.evidence.counts.fromContainer).toBe(4);
+        expect(out.evidence.counts.rehandled).toBe(1);
+        expect(out.evidence.score).toBe(0);
+    });
 });

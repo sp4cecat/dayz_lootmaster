@@ -4,7 +4,7 @@ import {
     WEIGHTS, LOG_MAX, SEVERITY_BANDS,
     WINDOW_MS, PAIR_WINDOW_MS, CYCLE_MAX_HELD_MS, QUICK_MS, LOAD_GRACE_MS,
     DUMP_MIN, DUMP_SPAN_MS, SPAWN_RADIUS_M, OPEN_MAX, IDLE_EVICT_MS, HOME_CLUSTER_M,
-    RAISE_CONSECUTIVE, HOLD_MARGIN, DECAY_PER_HOUR,
+    RAISE_CONSECUTIVE, HOLD_MARGIN, DECAY_PER_HOUR, HANDLED_MAX, CONFIDENT_CYCLES,
 } from '../../server/loot-cycle.js';
 
 /**
@@ -201,6 +201,203 @@ describe('pairing', () => {
             fresh: 1, pickX: 100, pickZ: 200, dropX: 103, dropZ: 204, distM: 5,
             kind: 'drop', matched: 'iid',
         });
+    });
+});
+
+describe('own gear and item provenance', () => {
+    it('never pairs a drop with a pickup of another item of the same class', () => {
+        // One bag on the back, a second one clipped to a vest that was picked up
+        // whole. Dropping the second is not the first one being discarded.
+        const { out } = run([
+            row('pickup', 'p', T0, 'SmershBag', { iid: 6 }),
+            row('drop', 'p', T0 + 38 * SEC, 'SmershBag', { iid: 9 }),
+            row('drop', 'p', T0 + 20 * MIN, 'SmershBag', { iid: 6 }),
+        ]);
+        const p = player(out, 'p');
+        expect(p.counts.cycles).toBe(0);            // 6 was held twenty minutes, 9 was never picked up
+        expect(p.counts.orphanDrops).toBe(1);
+        expect(p.counts.totalDrops).toBe(2);
+    });
+
+    it('does not call it a cycle when the item was theirs to begin with', () => {
+        // The first we see of the pistol is it leaving the inventory: it was
+        // carried in. Picking it back up and putting it down again is fidgeting.
+        const { out } = run([
+            row('drop', 'p', T0, 'Glock19', { iid: 1 }),
+            row('pickup', 'p', T0 + 4 * SEC, 'Glock19', { iid: 1, fresh: 0 }),
+            row('drop', 'p', T0 + 9 * SEC, 'Glock19', { iid: 1, held: 5 * SEC }),
+        ]);
+        const p = player(out, 'p');
+        expect(p.counts.cycles).toBe(0);
+        expect(p.counts.rehandled).toBe(1);
+        expect(p.counts.orphanDrops).toBe(1);
+        expect(p.counts.pickups).toBe(0);           // taking your own gear back is not a pickup
+        expect(p.score).toBe(0);
+    });
+
+    it('lets one item close one cycle however often it is handled', () => {
+        const rows = [row('pickup', 'p', T0, 'Rag', { iid: 1, fresh: 1 })];
+        for (let i = 0; i < 6; i++) {
+            rows.push(row('drop', 'p', T0 + (5 + i * 10) * SEC, 'Rag', { iid: 1 }));
+            rows.push(row('pickup', 'p', T0 + (10 + i * 10) * SEC, 'Rag', { iid: 1, fresh: 0 }));
+        }
+        const p = player(run(rows).out, 'p');
+        expect(p.counts.cycles).toBe(1);
+        expect(p.counts.rehandled).toBe(5);
+        expect(p.counts.pickups).toBe(1);
+    });
+
+    it('does not mistake a reused identity of another class for the same item', () => {
+        // `iid` restarts with the mission. After a restart, 5 is a different object.
+        const { out } = run([
+            row('drop', 'p', T0, 'Glock19', { iid: 5 }),
+            row('pickup', 'p', T0 + MIN, 'Rag', { iid: 5, fresh: 1 }),
+            row('drop', 'p', T0 + MIN + 5 * SEC, 'Rag', { iid: 5 }),
+        ]);
+        const p = player(out, 'p');
+        expect(p.counts.cycles).toBe(1);
+        expect(p.counts.rehandled).toBe(0);
+    });
+
+    it('forgets what was theirs once the drop leaves the window', () => {
+        const { out } = run([
+            row('drop', 'p', T0, 'Rag', { iid: 1 }),
+            row('pickup', 'p', T0 + WINDOW_MS + MIN, 'Rag', { iid: 1 }),
+            row('drop', 'p', T0 + WINDOW_MS + MIN + 5 * SEC, 'Rag', { iid: 1 }),
+        ]);
+        const p = player(out, 'p');
+        expect(p.counts.cycles).toBe(1);
+        expect(p.counts.rehandled).toBe(0);
+    });
+
+    it('caps the remembered identities per player', () => {
+        const rows = [];
+        for (let i = 0; i < HANDLED_MAX + 50; i++) rows.push(row('drop', 'p', T0 + i, `C${i}`, { iid: i + 1 }));
+        const { state } = run(rows);
+        const handled = state.players.get('p').handled;
+        expect(handled.size).toBe(HANDLED_MAX);
+        expect(handled.has(1)).toBe(false);          // oldest went first
+        expect(handled.has(HANDLED_MAX + 50)).toBe(true);
+    });
+
+    it('does not count a pickup that came out of a container', () => {
+        // Ingest 1.8.0 names the container on the pickup. Nothing left a loot point.
+        const { out } = run([
+            row('pickup', 'p', T0, 'Mag_Glock_15Rnd', { iid: 1, fresh: 0, detail: 'Glock19' }),
+            row('drop', 'p', T0 + 3 * SEC, 'Mag_Glock_15Rnd', { iid: 1, held: 3 * SEC }),
+            row('pickup', 'p', T0 + 10 * SEC, 'TunaCan', { iid: 2, fresh: 1, detail: '' }),
+            row('drop', 'p', T0 + 13 * SEC, 'TunaCan', { iid: 2, held: 3 * SEC }),
+        ]);
+        const p = player(out, 'p');
+        expect(p.counts.cycles).toBe(1);
+        expect(p.cycles[0].cls).toBe('TunaCan');
+        expect(p.counts.fromContainer).toBe(1);
+        expect(p.counts.pickups).toBe(2);            // still looting, so still a pickup
+    });
+
+    it('closes a deployed item by identity, not by class order', () => {
+        const { out } = run([
+            row('pickup', 'p', T0, 'Barrel', { iid: 1 }),
+            row('pickup', 'p', T0 + SEC, 'Barrel', { iid: 2 }),
+            row('deploy', 'p', T0 + 5 * SEC, 'Barrel', { iid: 2 }),
+            row('drop', 'p', T0 + 8 * SEC, 'Barrel', { iid: 1 }),
+        ]);
+        const p = player(out, 'p');
+        expect(p.counts.cycles).toBe(1);
+        expect(p.cycles[0].iid).toBe(1);
+        expect(p.cycles[0].pickTs).toBe(T0);
+    });
+
+    it('scores a pistol swap as nothing at all', () => {
+        // Worn pistol out of the holster onto the floor, attachments off it, a
+        // spare magazine tossed, the pristine one picked up and kept.
+        const { out } = run([
+            row('drop', 'p', T0, 'Glock19', { iid: 1, fresh: 0 }),
+            row('pickup', 'p', T0 + 4 * SEC, 'Mag_Glock_15Rnd', { iid: 2, fresh: 0, detail: 'Glock19' }),
+            row('pickup', 'p', T0 + 7 * SEC, 'PistolSuppressor', { iid: 3, fresh: 0, detail: 'Glock19' }),
+            row('pickup', 'p', T0 + 9 * SEC, 'TLRLight', { iid: 4, fresh: 0, detail: 'Glock19' }),
+            row('pickup', 'p', T0 + 12 * SEC, 'Glock19', { iid: 5, fresh: 1 }),
+            row('drop', 'p', T0 + 15 * SEC, 'Mag_Glock_15Rnd', { iid: 2, held: 11 * SEC }),
+            row('pickup', 'p', T0 + 18 * SEC, 'Glock19', { iid: 1, fresh: 0 }),      // second look at the old one
+            row('drop', 'p', T0 + 21 * SEC, 'Glock19', { iid: 1, held: 3 * SEC }),
+        ]);
+        const p = player(out, 'p');
+        expect(p.counts.cycles).toBe(0);
+        expect(p.score).toBe(0);
+        expect(p.severity).toBe('none');
+    });
+
+    it('does not flag a player comparing backpacks out of their own kit', () => {
+        // Recorded on staging: bags and a vest swapped on and off over four
+        // minutes, nearly all of them already the player's. The full recording
+        // scored 45 and sent them a notice.
+        const t = (m, s) => T0 + m * MIN + s * SEC;
+        const { out } = run([
+            row('drop', 'p', t(0, 0), 'ddu_coin_purse', { iid: 5 }),
+            row('pickup', 'p', t(0, 4), 'ddu_coin_purse', { iid: 5, fresh: 0 }),
+            row('drop', 'p', t(0, 11), 'ddu_coin_purse', { iid: 5, held: 6800 }),
+            row('pickup', 'p', t(2, 29), 'SmershBag', { iid: 6, fresh: 0 }),
+            row('drop', 'p', t(2, 29), 'NBCPack_White', { iid: 7 }),
+            row('pickup', 'p', t(3, 5), 'SmershVest', { iid: 8, fresh: 0 }),
+            row('drop', 'p', t(3, 7), 'SmershBag', { iid: 9 }),
+            row('pickup', 'p', t(3, 9), 'NBCPack_White', { iid: 7, fresh: 0 }),
+            row('drop', 'p', t(3, 11), 'NBCPack_White', { iid: 7, held: 1400 }),
+            row('drop', 'p', t(3, 18), 'SmershVest', { iid: 8, held: 13500 }),
+            row('pickup', 'p', t(3, 38), 'AliceBag_Black', { iid: 10, fresh: 0 }),
+            row('drop', 'p', t(3, 48), 'NBCPack_White', { iid: 11 }),
+            row('pickup', 'p', t(3, 50), 'NBCPack_White', { iid: 11, fresh: 0 }),
+            row('drop', 'p', t(3, 53), 'NBCPack_White', { iid: 11, held: 3400 }),
+            row('pickup', 'p', t(3, 56), 'SmershBag', { iid: 9, fresh: 0 }),
+            row('drop', 'p', t(3, 57), 'SmershBag', { iid: 9, held: 1500 }),
+        ]);
+        const p = player(out, 'p');
+        expect(p.counts.cycles).toBe(1);             // the vest: picked up off the floor, put back
+        expect(p.cycles[0].cls).toBe('SmershVest');
+        expect(p.counts.rehandled).toBe(4);
+        expect(p.severity).toBe('low');
+        expect(p.score).toBeLessThan(5);
+    });
+});
+
+describe('confidence', () => {
+    /** `n` fresh items, each put back two seconds later on the spot, all inside a minute. */
+    const quickFresh = (n) => {
+        const rows = [];
+        for (let i = 0; i < n; i++) {
+            rows.push(row('pickup', 'p', T0 + i * 4 * SEC, `C${i}`, { iid: i + 1, fresh: 1 }));
+            rows.push(row('drop', 'p', T0 + i * 4 * SEC + 2 * SEC, `C${i}`, { iid: i + 1, held: 2 * SEC }));
+        }
+        return rows;
+    };
+
+    it('scales the score by how many cycles stand behind it', () => {
+        expect(CONFIDENT_CYCLES).toBe(10);
+        expect(player(run(quickFresh(1)).out, 'p').confidence).toBe(0.1);
+        expect(player(run(quickFresh(4)).out, 'p').confidence).toBe(0.4);
+        expect(player(run(quickFresh(10)).out, 'p').confidence).toBe(1);
+        expect(player(run(quickFresh(40)).out, 'p').confidence).toBe(1);
+    });
+
+    it('keeps a look at two or three items well under a notice', () => {
+        // Before the floor, two fresh items put straight back scored 27: a rules
+        // warning for glancing at a tin of beans.
+        for (const n of [1, 2, 3, 4]) {
+            const p = player(run(quickFresh(n)).out, 'p');
+            expect(p.counts.cycles).toBe(n);
+            expect(p.severity).toBe('low');
+        }
+    });
+
+    it('leaves a real run of cycles exactly as it scored before', () => {
+        const p = player(run(classicCycler('p')).out, 'p');
+        expect(p.confidence).toBe(1);
+        const base = p.factors.reduce((s, f) => s + f.points, 0);
+        expect(p.score).toBe(Math.round(100 * base / LOG_MAX));
+    });
+
+    it('still reaches a notice at half a dozen and a warning at ten', () => {
+        expect(player(run(quickFresh(6)).out, 'p').severity).toBe('medium');
+        expect(player(run(quickFresh(10)).out, 'p').severity).toBe('high');
     });
 });
 

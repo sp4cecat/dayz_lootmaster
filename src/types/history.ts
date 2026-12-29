@@ -297,9 +297,19 @@ export interface FlagEvidence {
    * full sentences and are what the UI prefers to show.
    */
   excuse: { multiplier: number; reasons: string[]; notes?: string[] };
+  /**
+   * 0..1: how far the handful of cycles behind this score is from being a
+   * pattern. The score is already scaled by it. Optional: older backends do
+   * not send it, and it then reads as 1.
+   */
+  confidence?: number;
   counts: {
     cycles: number; pickups: number; orphanDrops: number;
     homeDrops: number; stashDrops: number; totalDrops: number;
+    /** Drops of an item the player had already put down once: their own gear. */
+    rehandled?: number;
+    /** Drops of an item taken out of a container rather than off the ground. */
+    fromContainer?: number;
   };
   cycles: CycleEvidence[];
 }

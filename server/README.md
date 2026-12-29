@@ -255,8 +255,9 @@ ack summary — is `server/item-finder.js`; response shapes are in `openapi.json
 Other answers: `409 unsupported` (mod older than 1.6.0 acks `"ignored"`),
 `409 disabled` (the mod's `itemIndex` is off), `503 mod_offline`.
 
-The full wire contract lives in the mod's own `openapi-ingest.json` (currently 1.7.0; a
-copy sits at the repo root). 1.7.0 adds each found item's attachments and cargo to the
+The full wire contract lives in the mod's own `openapi-ingest.json` (currently 1.8.0; a
+copy sits at the repo root). 1.8.0 puts the class of the container a `pickup` came out of
+in its `detail` (empty for the ground), 1.7.0 adds each found item's attachments and cargo to the
 `find` rows, 1.6.0 the item finder's `findItems` / `itemAction`
 commands, and 1.5.0 the combat kinds. 1.4.0 added item identity to action events — `iid` (per-run
 item number), `fresh` (CE-spawned this run and never held) and `held` (ms in the
@@ -319,6 +320,18 @@ happened, distinct classes — each with its evidence string. Home zones come fr
 the player's own `deploy`/`stash` history and the territories they belong to; a
 burst of drops with no matching pickups reads as storage triage and halves the
 score. A mod that sends no item identity produces a `silent` row scored 0.
+
+Three rules keep a gear change from reading as cycling. An item closes at most
+one cycle per player, and none at all if the first thing seen of it was that
+player dropping it — it was theirs, and handling it again on the floor frees no
+spawn point (`counts.rehandled`). A drop carrying an `iid` never pairs with a
+pickup carrying a different one, so two bags of one class are two bags. And a
+pickup whose `detail` names a container (ingest 1.8.0: an attachment off a gun on
+the ground, something out of a crate or a dead infected) is not a cycle candidate
+(`counts.fromContainer`). Finally the score is scaled by `confidence` =
+cycles / `CONFIDENT_CYCLES` (10), capped at 1: with the default bands that puts a
+notice at roughly five or six discarded items in the hour and a warning at eight
+to ten, where two used to be enough for a notice.
 
 `server/loot-cycle-runner.js` drives it every 30 s from a cursor over `action`,
 persists per-player verdicts to `player_flag` with hysteresis (two evaluations to

@@ -24,7 +24,32 @@
  * and falls back to class-name FIFO when identity is missing, because an older
  * mod build sends none. That fallback is why `capable.iid === false` silences the
  * score outright: class pairing is a fair display aid but a poor basis for
- * punishing anyone, and a missing field must never raise a score.
+ * punishing anyone, and a missing field must never raise a score. A drop that
+ * DOES carry an identity never falls back onto a pickup carrying a different
+ * one: those are two objects, and pairing them invents a cycle out of a player
+ * holding two bags of the same class.
+ *
+ * ## Why an item counts once, and never when it was already theirs
+ *
+ * A spawn point is freed the first time its item is carried off. Putting that
+ * item down and picking it up again frees nothing, so an identity can close at
+ * most one cycle per player. The same memory answers a second question: an item
+ * whose first appearance is this player DROPPING it was in their inventory all
+ * along — the pistol they logged in with, the pack they are swapping out — and
+ * handling it again on the floor is a gear change, not looting. Without this, a
+ * player comparing two backpacks scores exactly like one emptying a barracks.
+ *
+ * A pickup the mod says came out of a container (an attachment off a rifle on
+ * the ground, a tin out of a dead infected's pockets) is not a cycle candidate
+ * either: nothing left a loot point. Older mod builds do not say, and are
+ * treated as before.
+ *
+ * ## Why a handful of cycles is not a pattern
+ *
+ * Everybody picks up a thing or two, looks at it, and puts it back. The factors
+ * saturate quickly by design, so without a floor three or four such moments in
+ * an hour would read as a habit. The score is therefore scaled by how many
+ * cycles stand behind it, reaching face value only at CONFIDENT_CYCLES.
  *
  * ## Why the state is bounded and replayable
  *
@@ -76,6 +101,16 @@ export const SPAWN_RADIUS_M = 15;
 
 /** Cap on open (unpaired) pickups per player. Oldest is evicted past this. */
 export const OPEN_MAX = 400;
+
+/** Cap on item identities remembered as already handled, per player. Oldest goes first. */
+export const HANDLED_MAX = 2000;
+
+/**
+ * Cycles in the window at which a score is taken at face value. Below it the
+ * score is scaled by cycles / CONFIDENT_CYCLES: two discarded items are a
+ * moment, ten are a habit.
+ */
+export const CONFIDENT_CYCLES = 10;
 
 /** A player with no rows for this long is dropped from the state map. */
 export const IDLE_EVICT_MS = 2 * 3_600_000;
@@ -308,11 +343,21 @@ function newPlayer(pid) {
         /** @type {Map<string, object[]>} open pickups by class, FIFO — includes the ones above */
         openByCls: new Map(),
         openCount: 0,
+        /**
+         * @type {Map<number, {ts: number, cls: string}>} identities this player has
+         * already put down, in order of last drop. Class rides along because `iid`
+         * is only unique within one mission run: after a server restart the same
+         * number names a different object, and it almost never names one of the
+         * same class.
+         */
+        handled: new Map(),
         cycles: [],        // Cycle records, ascending by dropTs
-        pickups: [],       // { ts, cls, iid } counted pickups (grace-period ones excluded)
+        pickups: [],       // { ts, cls, iid } counted pickups (grace-period and own-gear ones excluded)
         orphanDrops: [],   // ts
         homeDrops: [],     // ts
         stashDrops: [],    // ts — stashes that closed a pairing
+        rehandled: [],     // ts — drops of an item that was already theirs
+        fromContainer: [], // ts — drops of an item taken out of a container, not off the ground
         totalDrops: [],    // ts — every drop/stash row
         lastConnectTs: null,
         lastDeathTs: null,
@@ -366,6 +411,10 @@ function openPickup(p, pk) {
 /**
  * Pair a drop with an open pickup: identity first, then class FIFO within
  * PAIR_WINDOW_MS. Returns null for an orphan.
+ *
+ * The class fallback exists for rows without identity. A drop that carries one
+ * may only fall back onto a pickup that carries none; an open pickup of the same
+ * class with a DIFFERENT identity is another object and stays open.
  */
 function takeOpen(p, row) {
     if (row.iid != null) {
@@ -378,8 +427,8 @@ function takeOpen(p, row) {
     const list = p.openByCls.get(row.cls);
     if (list) {
         while (list.length && row.ts - list[0].ts > PAIR_WINDOW_MS) removeOpen(p, list[0]);
-        if (list.length) {
-            const pk = list[0];
+        const pk = row.iid == null ? list[0] : list.find(k => k.iid == null);
+        if (pk) {
             removeOpen(p, pk);
             return { pk, matched: 'cls' };
         }
@@ -393,13 +442,38 @@ function clearOpen(p) {
     p.openCount = 0;
 }
 
+/** Remember that this player has put this identity down. Re-inserted so the Map stays in drop order. */
+function markHandled(p, iid, cls, ts) {
+    if (iid == null) return;
+    p.handled.delete(iid);
+    p.handled.set(iid, { ts, cls });
+    while (p.handled.size > HANDLED_MAX) p.handled.delete(p.handled.keys().next().value);
+}
+
+/** True when this player has already put this very item down inside the window. */
+function wasHandled(p, iid, cls) {
+    if (iid == null) return false;
+    const h = p.handled.get(iid);
+    return !!h && h.cls === cls;
+}
+
+function pruneHandled(p, cutoff) {
+    for (const [iid, h] of p.handled) {
+        if (h.ts >= cutoff) break;          // drop order, so the first survivor ends the walk
+        p.handled.delete(iid);
+    }
+}
+
 function prunePlayer(p, cutoff) {
     pruneFront(p.cycles, cutoff, 'dropTs');
     pruneFront(p.pickups, cutoff, 'ts');
     pruneFront(p.orphanDrops, cutoff);
     pruneFront(p.homeDrops, cutoff);
     pruneFront(p.stashDrops, cutoff);
+    pruneFront(p.rehandled, cutoff);
+    pruneFront(p.fromContainer, cutoff);
     pruneFront(p.totalDrops, cutoff);
+    pruneHandled(p, cutoff);
 }
 
 // ---------------------------------------------------------------------------
@@ -411,7 +485,9 @@ function prunePlayer(p, cutoff) {
  *
  * @param rows ascending by (ts, id). Kinds outside the known set are ignored.
  *   Row shape: { id, ts, pid, kind, cls, x, y, z, detail, iid, fresh, held, dropped }
- *   with `iid`/`fresh`/`held` null on rows from a mod that predates them.
+ *   with `iid`/`fresh`/`held` null on rows from a mod that predates them. On a
+ *   `pickup`, `detail` is the class of the container the item came out of, empty
+ *   for the ground (and always empty before ingest 1.8.0).
  * @param opts.homeZones Map<pid, {x, z, r, source}[]> — drops inside one are never cycles.
  */
 export function ingest(state, rows, { homeZones = null } = {}) {
@@ -446,25 +522,33 @@ export function ingest(state, rows, { homeZones = null } = {}) {
                 break;
             case 'pickup': {
                 if (p.lastConnectTs != null && row.ts - p.lastConnectTs <= LOAD_GRACE_MS) break;
+                const cls = row.cls == null ? '' : String(row.cls);
+                const iid = finite(row.iid) ? row.iid : null;
                 const pk = {
                     ts: row.ts,
-                    cls: row.cls == null ? '' : String(row.cls),
-                    iid: finite(row.iid) ? row.iid : null,
+                    cls,
+                    iid,
                     fresh: row.fresh === 1 || row.fresh === 0 ? row.fresh : null,
                     x: finite(row.x) ? row.x : null,
                     z: finite(row.z) ? row.z : null,
+                    // They put this very item down earlier: taking it back is not looting.
+                    own: wasHandled(p, iid, cls),
+                    // The mod names the container a pickup came out of; '' or absent is the ground.
+                    from: typeof row.detail === 'string' && row.detail !== '' ? row.detail : null,
                 };
-                p.pickups.push({ ts: pk.ts, cls: pk.cls, iid: pk.iid });
+                // Their own gear coming back is not a pickup worth a share of anything.
+                if (!pk.own) p.pickups.push({ ts: pk.ts, cls: pk.cls, iid: pk.iid });
                 openPickup(p, pk);
                 break;
             }
             case 'deploy':
             case 'destroy': {
-                // The item left the inventory by a route that is not a drop. Close the
-                // oldest pickup of its class quietly so a later drop of another one
-                // does not inherit its pickup.
-                const list = p.openByCls.get(row.cls == null ? '' : String(row.cls));
-                if (list && list.length) removeOpen(p, list[0]);
+                // The item left the inventory by a route that is not a drop. Close its
+                // pickup quietly — by identity when the row has one, else the oldest of
+                // its class — so a later drop does not inherit it.
+                const norm = { ts: row.ts, cls: row.cls == null ? '' : String(row.cls), iid: finite(row.iid) ? row.iid : null };
+                takeOpen(p, norm);
+                markHandled(p, norm.iid, norm.cls, row.ts);
                 break;
             }
             case 'drop':
@@ -485,12 +569,25 @@ function ingestDrop(p, row, homeZones) {
 
     const norm = { ...row, cls: row.cls == null ? '' : String(row.cls), iid: finite(row.iid) ? row.iid : null };
     const hit = takeOpen(p, norm);
+    // Whatever this drop turns out to be, the item has now been through their
+    // hands: it cannot be a cycle a second time. Marked AFTER pairing so the
+    // pickup being closed was judged on what was known when it happened.
+    markHandled(p, norm.iid, norm.cls, row.ts);
     if (!hit) {
         p.orphanDrops.push(row.ts);
         return;
     }
     const { pk, matched } = hit;
     if (row.kind === 'stash') p.stashDrops.push(row.ts);
+
+    if (pk.own) {
+        p.rehandled.push(row.ts);
+        return;
+    }
+    if (pk.from) {
+        p.fromContainer.push(row.ts);
+        return;
+    }
 
     // The mod's own held time is measured on the entity and survives anything we
     // may have missed; the timestamp delta is the fallback for an older build.
@@ -582,6 +679,8 @@ function scorePlayer(p, { cutoff, weights, logMax, silent, freshSilent, lossy, t
     const orphanDrops = countSince(p.orphanDrops, cutoff);
     const homeDrops = countSince(p.homeDrops, cutoff);
     const stashDrops = countSince(p.stashDrops, cutoff);
+    const rehandled = countSince(p.rehandled, cutoff);
+    const fromContainer = countSince(p.fromContainer, cutoff);
     const totalDrops = countSince(p.totalDrops, cutoff);
 
     const factors = [];
@@ -662,8 +761,13 @@ function scorePlayer(p, { cutoff, weights, logMax, silent, freshSilent, lossy, t
     }
     const multiplier = round(clamp(m, EXCUSE_MIN, 1), 3);
 
+    // Not an excuse but a confidence, and kept apart from them: the excuse floor
+    // protects a large body of evidence from being argued away, and this is the
+    // statement that there is no large body of evidence yet.
+    const confidence = round(clamp(cycles.length / CONFIDENT_CYCLES, 0, 1), 3);
+
     const base = factors.reduce((s, f) => s + f.points, 0);
-    const score = silent ? 0 : Math.round(clamp((100 * base / logMax) * multiplier, 0, 100));
+    const score = silent ? 0 : Math.round(clamp((100 * base / logMax) * multiplier * confidence, 0, 100));
 
     return {
         pid: p.pid,
@@ -672,12 +776,15 @@ function scorePlayer(p, { cutoff, weights, logMax, silent, freshSilent, lossy, t
         silent,
         factors: factors.sort((a, b) => b.points - a.points),
         excuse: { multiplier, reasons, notes },
+        confidence,
         counts: {
             cycles: cycles.length,
             pickups,
             orphanDrops,
             homeDrops,
             stashDrops,
+            rehandled,
+            fromContainer,
             totalDrops,
         },
         cycles: cycles.slice(-OUTPUT_CYCLES_MAX),
