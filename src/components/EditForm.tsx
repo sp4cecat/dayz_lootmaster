@@ -6,7 +6,7 @@ import EditFormSpawnableTab from './EditFormSpawnableTab';
 import { cx } from '@/utils/cx';
 import { Button } from '@/components/base/button/button';
 import { SectionSaveButton } from '@/components/base/SectionSaveButton';
-import { X, Save as SaveIcon } from 'lucide-react';
+import { X, Save as SaveIcon, MapPin } from 'lucide-react';
 import type { Type } from '@/utils/xml';
 
 interface EditFormProps {
@@ -32,7 +32,12 @@ interface EditFormProps {
   spawnableDirty?: boolean;
   /** Persists spawnabletypes edits. Resolve with { ok } / { ok:false, error } — never throw. */
   onSaveSpawnable?: () => Promise<{ ok: boolean; error?: string }>;
+  /** Open the map-wide item finder on these classes. The button is absent without it. */
+  onShowOnMap?: (classes: string[]) => void;
 }
+
+/** The item finder searches at most this many classes at once. */
+const SHOW_ON_MAP_MAX = 2;
 
 export default function EditForm({ 
   definitions, 
@@ -49,8 +54,11 @@ export default function EditForm({
   globalsDefaults = { LootDamageMin: null, LootDamageMax: null },
   loadouts = [],
   spawnableDirty = false,
-  onSaveSpawnable
+  onSaveSpawnable,
+  onShowOnMap
 }: EditFormProps) {
+  const mapClasses = selectedTypes.map(t => t.name).filter(Boolean);
+  const canShowOnMap = mapClasses.length > 0 && mapClasses.length <= SHOW_ON_MAP_MAX;
   const [activeTab, setActiveTab] = useTabParam<'CLE' | 'Spawnable' | 'Marketplace'>('CLE', ['CLE', 'Spawnable', 'Marketplace']);
   const [marketTabOpened, setMarketTabOpened] = useState(false);
   const [canSaveCLE, setCanSaveCLE] = useState(false);
@@ -119,7 +127,7 @@ export default function EditForm({
 
       {/* Tabs */}
       <div className="px-6 border-b border-gray-200 shrink-0 dark:border-gray-800 bg-white dark:bg-gray-900">
-        <div className="flex gap-8">
+        <div className="flex items-center gap-8">
           {tabs.map(tab => {
             const isActive = activeTab === tab.id;
             return (
@@ -143,6 +151,23 @@ export default function EditForm({
               </button>
             );
           })}
+          {onShowOnMap && (
+            <div className="ml-auto">
+              <Button
+                size="sm"
+                variant="secondary-gray"
+                icon={MapPin}
+                data-testid="show-in-live-map"
+                disabled={!canShowOnMap}
+                onClick={() => onShowOnMap(mapClasses)}
+                title={canShowOnMap
+                  ? 'Find every instance of this item on the running server'
+                  : `Select at most ${SHOW_ON_MAP_MAX} items to show them on the map`}
+              >
+                Show in live map
+              </Button>
+            </div>
+          )}
         </div>
       </div>
 

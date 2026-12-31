@@ -118,8 +118,9 @@ export default function ItemFinderSummary({
         <ol className="list-decimal space-y-1.5 pl-4 text-xs text-gray-600 marker:text-gray-400 dark:text-gray-300">
           <li>Pick one or two item classes above, by name or by class.</li>
           <li>
-            Search. Every instance on the server is drawn on the map, wherever it is — on the
-            ground, in a container or vehicle, or on a player.
+            Search. Every instance lying on the ground is drawn on the map. Tick{' '}
+            <span className="font-medium">Include in Inventories</span> to add the ones in
+            storage, in vehicle cargo or on a player.
           </li>
           <li>
             Click a marker for its details. Shift-click to build a selection, then reset its

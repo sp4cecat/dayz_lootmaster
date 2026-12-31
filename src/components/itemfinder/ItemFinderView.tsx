@@ -12,10 +12,11 @@ import { useCatalog } from '@/contexts/CatalogContext';
 import { useMapMetadata } from '@/hooks/useMapMetadata';
 import { useMapPanZoom } from '@/hooks/useMapPanZoom';
 import { useItemFinder } from '@/hooks/useItemFinder';
+import { useHashRoute } from '@/hooks/useHashRoute';
 import type { FoundItem, ItemActionKind } from '@/types/items';
 import {
-  EXPIRE_SOON_SECONDS, ITEM_PLACES, filterByPlace, groupItems, isDestructiveItemAction,
-  itemActionConfirm, pruneSelection, summariseItemAction, toggleSelection, type ItemPlace,
+  EXPIRE_SOON_SECONDS, ITEM_PLACES, ITEM_SLOTS, filterByPlace, groupItems, isDestructiveItemAction,
+  itemActionConfirm, pruneSelection, sanitizeItemClasses, summariseItemAction, toggleSelection, type ItemPlace,
 } from '@/utils/itemFinder';
 import ItemFinderBar from './ItemFinderBar';
 import ItemFinderLayer from './ItemFinderLayer';
@@ -64,10 +65,20 @@ const RAIL = 'w-80 shrink-0 min-h-0 rounded-xl border border-gray-200 dark:borde
  * binding. Found items are this screen's only markers: there are no players,
  * vehicles or events here, and so nothing for an item selection to compete with.
  */
+/** What is drawn while "Include in Inventories" is off. */
+const GROUND_ONLY: ReadonlySet<ItemPlace> = new Set<ItemPlace>(['ground']);
+
 export default function ItemFinderView({ onClose, missionName, isPanel = false }: ItemFinderViewProps) {
   const map = useMapMetadata(missionName);
   const worldSize = map.worldSize;
   const { connected } = useCatalog();
+  // Opened from an item elsewhere (the CLE editor's "Show in live map"): the classes
+  // ride in the hash, so the link also survives a reload.
+  const { getParam } = useHashRoute();
+  const linkedClasses = useMemo(
+    () => sanitizeItemClasses((getParam('cls') ?? '').split(',')).slice(0, ITEM_SLOTS.length),
+    [getParam],
+  );
 
   const finder = useItemFinder();
   const {
@@ -77,6 +88,10 @@ export default function ItemFinderView({ onClose, missionName, isPanel = false }
   const [places, setPlaces] = useState<ReadonlySet<ItemPlace>>(
     () => new Set(ITEM_PLACES.map(p => p.key)),
   );
+  // Off by default: the usual question is "where is it lying", and the items inside
+  // things are the ones an admin least wants swept up in a Select all by accident.
+  const [includeInventories, setIncludeInventories] = useState(false);
+  const shownPlaces = includeInventories ? places : GROUND_ONLY;
   const [selected, setSelected] = useState<ReadonlySet<string>>(NO_ITEM_IDS);
   const [pending, setPending] = useState<PendingItemAction | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -85,8 +100,8 @@ export default function ItemFinderView({ onClose, missionName, isPanel = false }
   // The where-filter decides what is drawn AND what can be selected: an item the
   // admin has hidden must not be sitting in a set that Delete is about to act on.
   const visibleItems = useMemo(
-    () => filterByPlace(result?.items ?? NO_FOUND_ITEMS, places),
-    [result, places],
+    () => filterByPlace(result?.items ?? NO_FOUND_ITEMS, shownPlaces),
+    [result, shownPlaces],
   );
   const groups = useMemo(() => groupItems(visibleItems), [visibleItems]);
   // Slot colours follow the order the answer lists the classes in, so the bar's
@@ -240,6 +255,14 @@ export default function ItemFinderView({ onClose, missionName, isPanel = false }
     setLastAction(null);
     void search(wanted);
   }, [search]);
+  // Run a linked search once, as soon as the mod is there to answer it.
+  const linkedRan = useRef('');
+  useEffect(() => {
+    const key = linkedClasses.join(',');
+    if (!key || !connected || linkedRan.current === key) return;
+    linkedRan.current = key;
+    onSearch(linkedClasses);
+  }, [linkedClasses, connected, onSearch]);
   const onClear = useCallback(() => {
     setLastAction(null);
     clear();
@@ -268,12 +291,15 @@ export default function ItemFinderView({ onClose, missionName, isPanel = false }
           busy={finder.busy}
           error={finder.error}
           visibleItems={visibleItems}
-          places={places}
+          places={shownPlaces}
           onTogglePlace={togglePlace}
+          includeInventories={includeInventories}
+          onIncludeInventories={setIncludeInventories}
           onSearch={onSearch}
           onRefresh={onRefresh}
           onClear={onClear}
           onSelectAll={selectAllOfClass}
+          initialClasses={linkedClasses}
         />
 
         <div className="flex-1 flex gap-4 min-h-0">
@@ -357,7 +383,7 @@ export default function ItemFinderView({ onClose, missionName, isPanel = false }
                 loading={finder.loading}
                 visibleItems={visibleItems}
                 markerCount={groups.length}
-                places={places}
+                places={shownPlaces}
                 lastAction={lastAction}
               />
             </div>

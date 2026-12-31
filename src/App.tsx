@@ -421,6 +421,7 @@ export default function App() {
                                                         loadouts={loadouts}
                                                         spawnableDirty={spawnableDirty}
                                                         onSaveSpawnable={persistSpawnableChanges}
+                                                        onShowOnMap={(classes) => navigate('map-tools:item-finder', { cls: classes.join(',') })}
                                                     />
                                                 </div>
                                             )}

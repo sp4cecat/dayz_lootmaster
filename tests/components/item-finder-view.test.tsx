@@ -213,7 +213,11 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-async function render() {
+/**
+ * `inventories` ticks "Include in Inventories" straight away, which is what nearly
+ * every test wants: the fixture's stored and carried items are the interesting ones.
+ */
+async function render({ inventories = true }: { inventories?: boolean } = {}) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -228,7 +232,12 @@ async function render() {
       />,
     );
   });
+  if (inventories) await click(inventoriesBox(container));
   return container;
+}
+
+function inventoriesBox(c: Element) {
+  return c.querySelector('[data-testid="item-finder-inventories"] input[type="checkbox"]') as HTMLInputElement;
 }
 
 const viewport = (c: Element) => c.querySelector('[data-testid="item-finder-map"]') as HTMLElement;
@@ -611,6 +620,65 @@ describe('item finder — markers', () => {
 
     expect(markers(container)).toHaveLength(3);
     // Hidden means unselected: Delete must never reach something the admin cannot see.
+    expect(panel(container)).toBeNull();
+  });
+});
+
+describe('item finder — opened on an item', () => {
+  afterEach(() => { window.location.hash = ''; });
+
+  it('puts the linked classes on the chips and searches them without being asked', async () => {
+    window.location.hash = '#/map-tools/item-finder?cls=M4A1,AKM';
+    const container = await render();
+
+    expect(finds()).toHaveLength(1);
+    expect(finds()[0].path).toBe('/api/items/find?cls=M4A1&cls=AKM');
+    expect(bar(container).textContent).toContain('M4A1');
+    expect(markers(container).length).toBeGreaterThan(0);
+  });
+
+  it('ignores a link that names nothing searchable', async () => {
+    window.location.hash = '#/map-tools/item-finder?cls=bad%20name,';
+    await render();
+    expect(finds()).toHaveLength(0);
+  });
+
+  it('keeps a link to the two classes one search can take', async () => {
+    window.location.hash = '#/map-tools/item-finder?cls=M4A1,AKM,TunaCan';
+    await render();
+    expect(finds()).toHaveLength(1);
+    expect(finds()[0].path).toBe('/api/items/find?cls=M4A1&cls=AKM');
+  });
+});
+
+describe('item finder — Include in Inventories', () => {
+  it('is off to begin with, and then draws only what is lying on the ground', async () => {
+    const container = await render({ inventories: false });
+    expect(inventoriesBox(container).checked).toBe(false);
+    await search(container);
+
+    const all = markers(container).length;
+    // No per-place chips while there is only one place on show.
+    expect(bar(container).querySelector('[aria-label="Show items"]')).toBeNull();
+    // What is held back is counted, not silently missing.
+    expect(summary(container)?.textContent).toContain('Containers & vehicles1 hidden');
+    expect(summary(container)?.textContent).toContain('Players1 hidden');
+
+    await click(inventoriesBox(container));
+    expect(inventoriesBox(container).checked).toBe(true);
+    expect(markers(container).length).toBeGreaterThan(all);
+    expect(bar(container).querySelector('[aria-label="Show items"]')).toBeTruthy();
+    expect(summary(container)?.textContent).not.toContain('hidden');
+  });
+
+  it('unticking it drops stored and carried items from the selection', async () => {
+    const container = await render();
+    await search(container);
+    await clickMarker(carried(container));
+    expect(panel(container)).toBeTruthy();
+
+    await click(inventoriesBox(container));
+    // Hidden means unselected, exactly as with the per-place chips.
     expect(panel(container)).toBeNull();
   });
 });

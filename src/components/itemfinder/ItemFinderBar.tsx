@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { AlertCircle, AlertTriangle, Eraser, RefreshCw, Search } from 'lucide-react';
 import { Button } from '../base/button/button';
+import { Checkbox } from '../base/checkbox/checkbox';
 import { ItemChipGrid } from '../expansion/ItemChipGrid';
 import { cx } from '@/utils/cx';
 import { useCatalog } from '@/contexts/CatalogContext';
@@ -26,11 +27,16 @@ interface ItemFinderBarProps {
   visibleItems: FoundItem[];
   places: ReadonlySet<ItemPlace>;
   onTogglePlace: (place: ItemPlace) => void;
+  /** Also show items that are inside something: storage, vehicle cargo, a player. */
+  includeInventories: boolean;
+  onIncludeInventories: (on: boolean) => void;
   onSearch: (classes: string[]) => void;
   onRefresh: () => void;
   onClear: () => void;
   /** Select every visible item of one class. */
   onSelectAll: (cls: string) => void;
+  /** Classes to start with on the chips, when the screen was opened on an item. */
+  initialClasses?: string[];
 }
 
 const PLACE_PHRASE: Record<ItemPlace, string> = {
@@ -56,10 +62,11 @@ const CHIP_OFF = 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50 dark:b
  */
 export default function ItemFinderBar({
   result, searched, loading, busy, error, visibleItems, places,
-  onTogglePlace, onSearch, onRefresh, onClear, onSelectAll,
+  onTogglePlace, includeInventories, onIncludeInventories,
+  onSearch, onRefresh, onClear, onSelectAll, initialClasses,
 }: ItemFinderBarProps) {
   const { connected, catalogByName } = useCatalog();
-  const [picked, setPicked] = useState<string[]>([]);
+  const [picked, setPicked] = useState<string[]>(() => sanitizeItemClasses(initialClasses ?? []));
   /** A typed entry the route would 400 on, kept only to explain why it was not added. */
   const [rejected, setRejected] = useState<string | null>(null);
 
@@ -142,7 +149,19 @@ export default function ItemFinderBar({
             Clear
           </Button>
 
-          {result && (
+          <span
+            data-testid="item-finder-inventories"
+            title="Also show items that are in storage, in vehicle cargo or in a player's inventory. Off shows only what is lying on the ground."
+          >
+            <Checkbox
+              size="sm"
+              label="Include in Inventories"
+              isSelected={includeInventories}
+              onChange={onIncludeInventories}
+            />
+          </span>
+
+          {result && includeInventories && (
             <div className="flex flex-wrap items-center gap-1 ml-auto" role="group" aria-label="Show items">
               {ITEM_PLACES.map(({ key, label }) => {
                 const on = places.has(key);
