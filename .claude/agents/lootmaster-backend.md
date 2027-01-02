@@ -1,6 +1,6 @@
 ---
 name: lootmaster-backend
-description: Node.js server, data-layer, and XML/JSON utility specialist for Lootmaster. Use for server/index.js changes, profile/mission file operations, IndexedDB schema, XML serialisation logic, API endpoint work, the CF Tools Cloud proxy (server/cftools-*.js, /api/cftools/* routes), the companion-mod ingest + history store (server/history-store.js, /ingest/*, /api/history/*), and the loot-cycle detector (server/loot-cycle*.js). Do NOT use for React components or DayZ economy domain concepts.
+description: Node.js server, data-layer, and XML/JSON utility specialist for Lootmaster. Use for server/index.js changes, profile/mission file operations, IndexedDB schema, XML serialisation logic, API endpoint work, the CF Tools Cloud proxy (server/cftools-*.js, /api/cftools/* routes), the companion-mod ingest + history store (server/history-store.js, /ingest/*, /api/history/*), the loot-cycle detector (server/loot-cycle*.js), and server-to-server sync (server/sync-*.js, /api/sync/*). Do NOT use for React components or DayZ economy domain concepts.
 tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
@@ -77,7 +77,17 @@ Verified API facts (from the cftools.js SDK + live staging — do not re-derive)
 - `loot-cycle-config.js` — policy in gitignored `server/.cache/loot-cycle.json` (webhook URL is a secret; `redactedView` for the browser). Consequence actions live in `server/index.js` (`lootActions`): message/kick via the mod command queue with CF Tools fallback; temp ban = BattlEye `addBan <BE GUID> <min> <reason>` over `cftools.rawRcon`, GUID from `server/be-guid.js` (md5 of "BE" + steam64 LE).
 - Preview (`/api/history/loot-cycle/preview`) scores as of the LAST event in the range, not the range end — the window is trailing, so a week-wide `to` would prune everything.
 
+## Server-to-server sync (`server/sync-*.js`, `/api/sync/*`)
+A destination install pulls a source install's mission + settings files and mirrors them (staging ← live). Full description in `server/README.md`.
+- `sync-rules.js` is PURE and is the only place scope is decided: `classify(root, rel)` → `mission` / `settings` / `persistence` or `{skip}`; `buildPlan` diffs two listings; `compileExcludes` is the operator's leave-alone list. Roots are `mission` and `profiles` only. **Any change to `classify()` must bump `RULES_VERSION`** — both ends run it, and a file one end skips and the other does not gets deleted. Unknown mods default to `settings`.
+- `sync-scan.js` walks + SHA-256s (always content, never size/mtime; `(path,size,mtime)` cache). Symlinks/junctions are never followed. Unreadable files are returned as `unreadable`, and the plan must hold them out — unknown is not absent.
+- `sync-export.js` is the source side: three GET routes behind `Authorization: Bearer <export token>`, off until a token is generated, no CORS headers on purpose. `resolveSyncFile` re-checks every requested path against `classify()` and a realpath containment test.
+- `sync-pull.js` is the destination side: `buildPreview` (reads both, writes nothing), `applyPlan` (download everything → verify against the previewed hashes → only then rename displaced files into `<serverPath>/.lootmaster-sync/backups/<stamp>/` and rename the new ones in), `createSyncManager` (in-memory plans, one background job). Persistence is refused while `detectServerRunning(serverPath)` is true and needs `confirmStopped` when it is null.
+- `sync-config.js` — tokens, source address and per-profile links in gitignored `server/.cache/sync.json`; `redactedView` for the browser. `handleSyncRoute` in `server/index.js` dispatches before the `X-Profile-ID` gate.
+- `tools/sync-from-live.mjs` is a console front end to the same routes. It uses `node:http` with `agent: false` and `process.exitCode`: `process.exit()` after a `fetch` trips a libuv assertion on Windows and clobbers the exit code.
+
 ## Testing
+- Sync: `tests/server/sync-{rules,config,pull}.test.js` — `sync-pull` runs a real HTTP hop between two temp server trees; `tests/components/sync-from-live.test.tsx`
 - Framework: Vitest; environment: `jsdom` (required for `DOMParser`)
 - Run: `npx vitest run` (preferred; `npm test -- --watch=false` triggers a vitest CLI warning)
 - Focus coverage on `src/utils/xml.ts`, `src/utils/validation.js`, `src/hooks/useLootData.js`

@@ -62,6 +62,7 @@ export const NAV_ITEMS: NavItem[] = [
   ]},
   { id: 'tools', label: 'Tools', icon: Settings, subItems: [
     { id: 'snapshots', label: 'Snapshots' },
+    { id: 'sync', label: 'Sync from live' },
     { id: 'adm', label: 'ADM records' },
     { 
       id: 'expansion', 

@@ -10,7 +10,7 @@ Agent definitions live in `.claude/agents/`. Invoke via the Agent tool with the 
 
 ## lootmaster-backend
 **File**: `.claude/agents/lootmaster-backend.md`
-**Use for**: `server/index.js` changes, profile/mission file I/O, IndexedDB schema (`src/utils/idb.js`), XML serialisation (`src/utils/xml.ts`), API endpoint design, change-log audit trail, CF Tools Cloud proxy (`server/cftools-{config,client,service}.js`, `/api/cftools/*` routes, TTL caching, degradation reasons), companion-mod ingest + `node:sqlite` history store (`server/history-store.js`, `/ingest/*`, `/api/history/*`), loot-cycle detector and ladder (`server/loot-cycle{,-runner,-config,-webhook}.js`, `server/be-guid.js`).
+**Use for**: `server/index.js` changes, profile/mission file I/O, IndexedDB schema (`src/utils/idb.js`), XML serialisation (`src/utils/xml.ts`), API endpoint design, change-log audit trail, CF Tools Cloud proxy (`server/cftools-{config,client,service}.js`, `/api/cftools/*` routes, TTL caching, degradation reasons), companion-mod ingest + `node:sqlite` history store (`server/history-store.js`, `/ingest/*`, `/api/history/*`), loot-cycle detector and ladder (`server/loot-cycle{,-runner,-config,-webhook}.js`, `server/be-guid.js`), server-to-server sync (`server/sync-{rules,scan,export,pull,config}.js`, `/api/sync/*`, `tools/sync-from-live.mjs`).
 **Skip when**: the task is about React rendering or DayZ config semantics.
 
 ## lootmaster-dayz
@@ -46,3 +46,5 @@ Agent definitions live in `.claude/agents/`. Invoke via the Agent tool with the 
 | Tune loot-cycle scoring, the ladder, flags/enforcement storage, or the runner | `lootmaster-backend` |
 | Flags rail, policy modal, history hooks/types, live-map flag badges | `lootmaster-frontend` |
 | Whether a behaviour is loot cycling, why a flag is a false positive, what the mod can/cannot see | `lootmaster-dayz` |
+| Change what "Sync from live" copies, skips or treats as persistence (`server/sync-rules.js`), or how an apply is made safe | `lootmaster-backend` |
+| The Sync from live screen (`src/components/SyncFromLiveView.tsx`) | `lootmaster-frontend` |

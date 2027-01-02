@@ -71,7 +71,7 @@ All file access for a profile is derived from `serverPath` + `missionName`, wher
 - **`X-Profile-ID`** — selects the active profile. **Required for every `/api/*` route** except `/api/health` and the profile-independent routes listed below. A missing/unknown id returns `400 {"error":"Missing or invalid X-Profile-ID header"}`.
 - **`X-Editor-ID`** — audit attribution, recorded in `changes.txt` and snapshot metadata (defaults to `unknown`).
 
-Profile-independent routes (no `X-Profile-ID` needed): `/api/profiles*`, `/api/loadouts*`, `/api/scan-missions`, `/api/health`, and the companion-mod routes (`/api/catalog*`, `/ingest*`, `/items*`, `/api/items/*`).
+Profile-independent routes (no `X-Profile-ID` needed): `/api/profiles*`, `/api/loadouts*`, `/api/scan-missions`, `/api/health`, the companion-mod routes (`/api/catalog*`, `/ingest*`, `/items*`, `/api/items/*`), and the sync settings and export routes (`/api/sync/config|source|export-token|remote-profiles`, `/api/sync/export/*` — see **Server-to-server sync**).
 
 ### CORS
 
@@ -189,6 +189,100 @@ for a week counts for them. Missing movement data never raises a score.
 |---|---|---|
 | `/api/lint` | GET | Lint every `.xml`/`.json` under the mission and profiles dirs |
 | `/api/health` and `/` | GET | Health check: `{ok: true, profilesCount}` |
+
+### Server-to-server sync (`/api/sync/*`)
+
+Makes one server match another: a staging server pulls the live server's mission files
+and mod settings so that what is tested is what is running. It is a **pull**, started on
+the server that receives, and a **mirror**: files the source does not have are removed
+here. Screen: Tools → Sync from live. Console: `node tools/sync-from-live.mjs`.
+
+Each install can be a source, a destination, or both.
+
+| Route | Methods | Purpose |
+|---|---|---|
+| `/api/sync/config` | GET | Redacted settings for this install (+ the selected profile's link and last sync). Never returns a token |
+| `/api/sync/export-token` | POST, DELETE | **Source.** Turn the export on / rotate the token (the response is the only time the token is readable); turn it off |
+| `/api/sync/source` | PUT, DELETE | **Destination.** `{baseUrl, token?}` of the source Lootmaster. Saved, then tested: `{ok, profiles}` or `{ok:false, reason, error}` |
+| `/api/sync/remote-profiles` | GET | **Destination.** The source's profiles; doubles as the connection test |
+| `/api/sync/link` | PUT | **Destination**, `X-Profile-ID`. `{remoteProfileId, remoteProfileName, excludes[]}`: which source profile this one mirrors, and what to leave alone |
+| `/api/sync/preview` | POST | **Destination**, `X-Profile-ID`. `{includePersistence?}` → the plan: every add, replace and delete, with warnings. Writes nothing |
+| `/api/sync/apply` | POST | **Destination**, `X-Profile-ID`. `{planId, confirmStopped?}` → `202 {job}`. Runs in the background |
+| `/api/sync/status` | GET | **Destination**, `X-Profile-ID`. `{job, lastSync}`: progress of the running apply, or how the last one ended |
+| `/api/sync/export/profiles` | GET | **Source**, bearer token. Profiles that can be pulled from |
+| `/api/sync/export/manifest` | GET | **Source**, bearer token. `?profile=<id>[&persistence=1]` → every in-scope file with size, mtime and SHA-256 |
+| `/api/sync/export/file` | GET | **Source**, bearer token. `?profile=<id>&root=mission\|profiles&path=…` → one file's bytes |
+
+Failures carry a `reason` (`unreachable`, `bad_token`, `export_disabled`, `rules_mismatch`,
+`remote_root_missing`, `source_changed`, `server_running`, `plan_expired`, …): `502` when
+the other server is the problem, `409` when something has to be fixed first, `400` when
+this install is not set up.
+
+#### What is synced
+
+Two folders, relative to each profile's `serverPath` (`server/sync-rules.js` is the one
+place this is decided, and both ends run it):
+
+| Bucket | What | Synced |
+|---|---|---|
+| mission | `mpmissions/<mission>`: CE xml, `db/`, `init.c`, `cfggameplay.json`, `expansion/`, `env/`, map group files | always |
+| settings | `profiles/<mod>/…`: Expansion settings, market, traders, quest definitions; Deerisle; spacecat; Zenarchist; … | always |
+| persistence | `mpmissions/<mission>/storage_*`, and player data under `profiles/` (Expansion ATM, groups, hardline, quest progress, AltGuard ledgers, …) | only when ticked |
+| never | `gamelabs.cfg`, `BattlEye/`, `@GameLabsStorage/` (a server's identity); `CommunityOnlineTools/`, `PermissionsFramework/` (admin permissions); logs and dumps; archives; `.bak`; `.git`, `.idea`, `.lootmaster*` | never, in either direction |
+
+Nothing outside those two folders is touched: not `serverDZ.cfg`, not the mod folders, not
+the launch parameters. A mod nobody has classified counts as **settings**, so a new mod's
+data file is synced until it is added to `PROFILE_PERSISTENCE`; the reverse mistake would
+silently leave a setting out of every sync.
+
+Each profile link also carries an **exclusion list** (`mission/init.c`,
+`profiles/Zenarchist/`, `*.py`) for files the destination keeps as its own — a test
+harness in `init.c`, a config that posts to a Discord webhook. An excluded file is
+neither written nor deleted. The preview warns when an incoming file contains a webhook.
+
+#### How an apply stays safe
+
+- **Preview first, and exactly that.** A plan is the hash of every file on both sides at
+  one moment. Apply downloads everything into `<serverPath>/.lootmaster-sync/incoming/`
+  and checks each file against the hash the preview promised *before* anything is
+  changed; if the source moved on, it stops with `source_changed` and nothing is touched.
+  Plans are held in memory for 30 minutes, one per profile, and are applied once.
+- **Nothing is destroyed.** A file that is replaced or deleted is renamed into
+  `<serverPath>/.lootmaster-sync/backups/<timestamp>/`, in the shape of the tree it came
+  from, beside a `report.json` of what was done. The newest 10 are kept. To undo a sync,
+  move the files back.
+- **Unknown is not absent.** A file either side could not read is held out of the plan.
+  A source profile with no mission folder is refused outright rather than read as
+  "delete every mission file".
+- **Persistence needs the game server stopped.** It is refused when a `DayZServer_x64.exe`
+  is running out of the profile's `serverPath`, and needs an explicit confirmation when
+  that cannot be determined (a server running under another account). The copy is taken
+  from a source that may be mid-save, so world files that change during the download are
+  accepted as downloaded and counted in the report.
+- **Both ends must run the same rules.** `RULES_VERSION` travels with every manifest and a
+  mismatch is refused: a file one end skips and the other does not would be deleted.
+  Bump it with any change to `classify()`, and update both servers together.
+
+Settings live in gitignored `server/.cache/sync.json` (`SYNC_CONFIG_FILE` overrides). Both
+tokens are write-only from the browser.
+
+#### Connecting two servers
+
+The export is authenticated, but the rest of this API is not, so the source must not be
+put on the open internet. Use a private tunnel:
+
+1. Install [Tailscale](https://tailscale.com/download) (or WireGuard) on both machines and
+   sign both in to the same account. Note each machine's tunnel address (`100.x.y.z`).
+2. On the **source**, allow the destination in, and nobody else:
+   `New-NetFirewallRule -DisplayName "Lootmaster sync" -Direction Inbound -Protocol TCP -LocalPort 4317 -RemoteAddress <destination tunnel address> -Action Allow`
+3. On the **source**, open Tools → Sync from live → *Let another server pull from this
+   one* → Generate token, and copy it.
+4. On the **destination**, same screen: enter `http://<source tunnel address>:4317` and
+   the token, Save and test, choose the source profile to mirror, Save.
+5. Preview, read it, Apply. Restart the game server to load the new files.
+
+That firewall rule is also what keeps the source's unauthenticated routes (every editor
+write, `/ingest/*`) reachable from exactly one machine rather than the whole tunnel.
 
 ### Companion-mod integration (optional)
 

@@ -38,6 +38,13 @@ import * as lootWebhook from './loot-cycle-webhook.js';
 import {beGuidFor} from './be-guid.js';
 import * as itemFinder from './item-finder.js';
 import {checkCarrierLootPayload} from './carrier-loot.js';
+import * as syncConfig from './sync-config.js';
+import {handleExportRoute, EXPORT_PREFIX} from './sync-export.js';
+import {RULES_VERSION as SYNC_RULES_VERSION, SKIP_REASONS as SYNC_SKIP_REASONS} from './sync-rules.js';
+import {
+    SyncError, applyPlan as applySyncPlan, buildPreview as buildSyncPreview,
+    createHttpRemote, createSyncManager, readLastSync,
+} from './sync-pull.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -199,6 +206,8 @@ await loadProfiles();
 // CF Tools Cloud credentials + per-profile server bindings (server/.cache/cftools.json)
 await cftoolsConfig.loadConfig();
 await lootPolicy.loadConfig();
+// Server-to-server sync: export token, source address, per-profile links (server/.cache/sync.json)
+await syncConfig.loadConfig();
 
 function corsHeaders() {
     return {
@@ -3085,6 +3094,194 @@ function buildTraderMapLine({ className, traderFileName, position, orientation, 
     return `${String(className)}.${String(traderFileName)}|${posStr}|${oriStr}|${gearStr}`;
 }
 
+// ---- Server-to-server sync (/api/sync/*) ----
+// One install pulls another's mission and settings files so that it matches
+// (staging mirroring live). /api/sync/export/* is the source side and lives in
+// sync-export.js; everything else here is the destination side and the settings
+// for both. Previews never write; an apply runs in the background and is polled.
+
+const syncManager = createSyncManager();
+
+// How a SyncError maps onto HTTP. Anything about the other server is a 502 (it
+// is upstream of us); anything the operator has to fix first is a 409.
+const SYNC_STATUS = {
+    unreachable: 502, bad_response: 502, no_export: 502, download_failed: 502,
+    not_configured: 400, not_linked: 400, bad_plan: 400,
+};
+function sendSyncError(res, err) {
+    if (!(err instanceof SyncError)) throw err;
+    json(res, SYNC_STATUS[err.reason] || 409, { error: err.message, reason: err.reason, paths: err.paths });
+}
+
+function syncRemoteOrThrow() {
+    const source = syncConfig.getSource();
+    if (!source) throw new SyncError('not_configured', 'No source server is set up yet.');
+    return createHttpRemote(source);
+}
+
+// Handles any /api/sync/* route. Dispatched BEFORE the profile gate: the export
+// routes identify their profile by query string (the caller is another server,
+// with its own profile ids), and the settings routes are install-wide.
+// Returns true if it took the request.
+async function handleSyncRoute(url, req, res) {
+    const { pathname } = url;
+    if (pathname !== '/api/sync' && !pathname.startsWith('/api/sync/')) return false;
+
+    if (pathname === EXPORT_PREFIX || pathname.startsWith(`${EXPORT_PREFIX}/`)) {
+        return handleExportRoute(url, req, res, { getProfiles: () => profiles, getPaths });
+    }
+
+    const route = pathname.slice('/api/sync/'.length).replace(/\/+$/, '');
+    const parseBody = async () => {
+        const raw = await readBody(req);
+        return raw ? JSON.parse(raw) : {};
+    };
+    const xProfileId = req.headers['x-profile-id'];
+    const profile = profiles.find(p => String(p.id).toLowerCase() === String(xProfileId).toLowerCase());
+    // getPaths() plus the mission name, which the preview compares with the source's.
+    const syncPaths = () => ({ ...getPaths(profile), missionName: profile.missionName });
+    const needProfile = () => {
+        if (profile) return true;
+        badRequest(res, 'Missing or invalid X-Profile-ID header');
+        return false;
+    };
+
+    try {
+        // --- install-wide settings ---
+
+        if (route === 'config') {
+            if (req.method !== 'GET') { methodNotAllowed(res); return true; }
+            json(res, 200, {
+                ...syncConfig.redactedView(profile && profile.id),
+                rulesVersion: SYNC_RULES_VERSION,
+                skipReasons: SYNC_SKIP_REASONS,
+                lastSync: profile ? await readLastSync(getPaths(profile)) : null,
+            });
+            return true;
+        }
+
+        if (route === 'export-token') {
+            // The one response that ever carries a token: it has to get to the other server somehow.
+            if (req.method === 'POST') { json(res, 200, { token: await syncConfig.generateExportToken() }); return true; }
+            if (req.method === 'DELETE') { await syncConfig.clearExportToken(); json(res, 200, { ok: true }); return true; }
+            methodNotAllowed(res);
+            return true;
+        }
+
+        if (route === 'source') {
+            if (req.method === 'DELETE') { await syncConfig.clearSource(); json(res, 200, { ok: true }); return true; }
+            if (req.method !== 'PUT') { methodNotAllowed(res); return true; }
+            const body = await parseBody();
+            try {
+                await syncConfig.setSource({ baseUrl: body.baseUrl, token: body.token });
+            } catch (err) {
+                badRequest(res, err.message);
+                return true;
+            }
+            // Saved either way - the tunnel may simply be down right now - but say
+            // at once whether it works, so a typo is not discovered at sync time.
+            try {
+                const list = await syncRemoteOrThrow().profiles();
+                json(res, 200, { ok: true, source: syncConfig.redactedView().source, profiles: list });
+            } catch (err) {
+                if (!(err instanceof SyncError)) throw err;
+                json(res, 200, { ok: false, source: syncConfig.redactedView().source, reason: err.reason, error: err.message });
+            }
+            return true;
+        }
+
+        if (route === 'remote-profiles') {
+            if (req.method !== 'GET') { methodNotAllowed(res); return true; }
+            try {
+                json(res, 200, { ok: true, profiles: await syncRemoteOrThrow().profiles() });
+            } catch (err) {
+                if (!(err instanceof SyncError)) throw err;
+                json(res, 200, { ok: false, reason: err.reason, error: err.message, profiles: [] });
+            }
+            return true;
+        }
+
+        // --- per profile ---
+
+        if (route === 'link') {
+            if (!needProfile()) return true;
+            if (req.method !== 'PUT') { methodNotAllowed(res); return true; }
+            const body = await parseBody();
+            await syncConfig.setLink(profile.id, {
+                remoteProfileId: body.remoteProfileId || null,
+                remoteProfileName: body.remoteProfileName || null,
+                excludes: body.excludes,
+            });
+            json(res, 200, { ok: true, link: syncConfig.getLink(profile.id) });
+            return true;
+        }
+
+        if (route === 'preview') {
+            if (!needProfile()) return true;
+            if (req.method !== 'POST') { methodNotAllowed(res); return true; }
+            const body = await parseBody();
+            const link = syncConfig.getLink(profile.id);
+            if (!link) throw new SyncError('not_linked', 'Choose which source profile this one mirrors first.');
+            const plan = await buildSyncPreview({
+                remote: syncRemoteOrThrow(),
+                remoteProfileId: link.remoteProfileId,
+                paths: syncPaths(),
+                includePersistence: !!body.includePersistence,
+                excludes: link.excludes,
+            });
+            syncManager.remember(profile.id, plan);
+            json(res, 200, plan);
+            return true;
+        }
+
+        if (route === 'apply') {
+            if (!needProfile()) return true;
+            if (req.method !== 'POST') { methodNotAllowed(res); return true; }
+            const body = await parseBody();
+            const held = syncManager.take(String(body.planId || ''));
+            if (!held || held.profileId !== profile.id) {
+                throw new SyncError('plan_expired', 'That preview has expired. Preview again before applying.');
+            }
+            if (!held.plan.entries.length) throw new SyncError('nothing_to_do', 'There is nothing to sync.');
+            if (held.plan.blocked) throw new SyncError(held.plan.blocked.code, held.plan.blocked.message);
+            const remote = syncRemoteOrThrow();
+            const paths = syncPaths();
+            const editorId = String(req.headers['x-editor-id'] || 'unknown');
+            const job = syncManager.start(profile.id, held.plan.id, async (onProgress) => {
+                try {
+                    return await applySyncPlan({
+                        plan: held.plan, remote, paths, editorId, onProgress,
+                        confirmStopped: !!body.confirmStopped,
+                    });
+                } finally {
+                    // Whatever landed, the cached view of this profile's folders is stale.
+                    groupFolderCaches.delete(profile.id);
+                    groupFilesCaches.delete(profile.id);
+                    groupSpawnableFilesCaches.delete(profile.id);
+                }
+            });
+            json(res, 202, { job });
+            return true;
+        }
+
+        if (route === 'status') {
+            if (!needProfile()) return true;
+            if (req.method !== 'GET') { methodNotAllowed(res); return true; }
+            json(res, 200, {
+                job: syncManager.status(profile.id),
+                lastSync: await readLastSync(getPaths(profile)),
+            });
+            return true;
+        }
+    } catch (err) {
+        sendSyncError(res, err);
+        return true;
+    }
+
+    notFound(res);
+    return true;
+}
+
 const server = http.createServer(async (req, res) => {
     try {
         // Preflight CORS
@@ -3126,6 +3323,12 @@ const server = http.createServer(async (req, res) => {
         // CF Tools Cloud proxy (resolves its own profile; /app and /grants are profile-independent)
         if (pathname.startsWith('/api/cftools')) {
             if (await handleCftoolsRoute(url, req, res)) return;
+        }
+
+        // Server-to-server sync (export routes carry their own profile and token;
+        // the rest resolve the profile themselves from X-Profile-ID)
+        if (pathname === '/api/sync' || pathname.startsWith('/api/sync/')) {
+            if (await handleSyncRoute(url, req, res)) return;
         }
 
         // Profile & Snapshot Management

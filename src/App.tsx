@@ -25,6 +25,7 @@ import { ExpansionBasesEditor } from './components/ExpansionBasesEditor';
 import { CarrierLootEditor } from './components/deerisle/CarrierLootEditor';
 import ProfileManager from './components/ProfileManager';
 import { SnapshotModal } from './components/SnapshotModal';
+import SyncFromLiveView from './components/SyncFromLiveView';
 import { LoadoutDesigner } from './components/LoadoutDesigner';
 import { SpawnableTypesManager } from './components/SpawnableTypesManager';
 import HeatMapModal from './components/HeatMapModal';
@@ -553,6 +554,15 @@ export default function App() {
                                 onClose={() => setView('cle')}
                                 selectedProfileId={selectedProfileId}
                                 inline={true}
+                            />
+                        )}
+                        {view === 'tools:sync' && (
+                            <SyncFromLiveView
+                                onClose={() => setView('cle')}
+                                selectedProfileId={selectedProfileId!}
+                                profileName={selectedProfile?.name}
+                                onApplied={reloadFromFiles}
+                                isPanel={true}
                             />
                         )}
                         {view === 'tools:adm' && (
